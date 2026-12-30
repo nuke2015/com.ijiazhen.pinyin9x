@@ -1,7 +1,6 @@
 plugins {
     id 'com.android.application'
 }
-apply plugin: 'org.jetbrains.kotlin.android'
 
 android {
     namespace 'com.ijiazhen.pinyin9x'
@@ -30,8 +29,10 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
 
-    kotlinOptions {
-        jvmTarget = '1.8'
+    sourceSets {
+        main {
+            java.exclude '**/SherpaOnnxVoiceRecognizer.kt'
+        }
     }
 
     tasks.withType(JavaCompile) {
@@ -40,8 +41,4 @@ android {
 }
 
 dependencies {
-    // sherpa-onnx 流式语音识别引擎（FunASR Paraformer 模型，边说边写）
-    // 使用本地 AAR（GitHub Releases 预编译），JitPack 无法构建此项目
-    implementation fileTree(dir: 'libs', include: ['*.aar'])
-    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.22'
 }
