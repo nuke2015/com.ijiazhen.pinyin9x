@@ -1,26 +1,19 @@
 package com.ijiazhen.pinyin9x;
 
-import android.animation.ValueAnimator;
-import android.content.BroadcastReceiver;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.graphics.*;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.Vibrator;
 import android.text.TextUtils;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.*;
 import android.graphics.drawable.GradientDrawable;
-import android.content.Intent;
 
 import java.util.*;
 
@@ -38,7 +31,6 @@ public class PinyinIME extends InputMethodService {
     private static final int MODE_NUMBER = 4;
     private static final int MODE_CLIPBOARD = 5;
     private static final int MODE_FAVORITES = 6;
-    private static final int MODE_SETTINGS = 7; // 2026-08-01: 设置面板
 
     // === 状态 ===
     private int currentMode = MODE_PINYIN;
@@ -47,49 +39,92 @@ public class PinyinIME extends InputMethodService {
     private StringBuilder pinyinDigits = new StringBuilder();
     private List<PinyinEngine.Candidate> candidates = new ArrayList<>();
     private int candidatePage = 0;
-    private static final int PAGE_SIZE = 8;
+    // [候选条数12-2026-08-17] 候选/翻页/查找三处每页统一12条，滚动查看更方便
+    private static final int PAGE_SIZE = 12;
+    // 2026-08-09: 剪切/收藏列表懒加载分页 — 每页12条，滚动到底追加
+    private static final int LIST_PAGE_SIZE = 12;
+    private int clipPage = 0;
+    private int favPage = 0;
+    private boolean clipLoading = false;
+    private boolean favLoading = false;
     private boolean selMode = false;
     private KeyButton selToggleBtn;
     private TextView expandToggleBtn;
     private boolean expandMode = false;
     private int expandPage = 0;
-    private static final int EXPAND_LOAD = 20;
+    // [候选条数12-2026-08-17] 翻页展开每页12条
+    private static final int EXPAND_LOAD = 12;
     private boolean composingExpandMode = false;
     private int composingExpandPage = 0;
-    private static final int COMPOSING_EXPAND_LOAD = 28;
+    // [候选条数12-2026-08-17] 组词翻页展开每页12条
+    private static final int COMPOSING_EXPAND_LOAD = 12;
 
     // === 三步上栏状态 ===
     private boolean isComposing = false;
-    private List<List<String>> composingPinyinOptions;
     private List<String> composingPinyins;
     private StringBuilder composingChars;
     private int composingIndex;
     private int composingCharPage;
     private int lastComposingIndex = -1;
     private String composingDigitStr;
-    private static final int COMPOSING_PAGE_SIZE = 8;
+    // [候选条数12-2026-08-17] 组词选字每页12条
+    private static final int COMPOSING_PAGE_SIZE = 12;
+    // [拼音组合候选200-2026-08-24] 三步上栏拼音选择阶段候选每页200条
+    private static final int PINYIN_SELECT_PAGE_SIZE = 200;
 
-    // === 撤消栈 ===
-    private LinkedList<String> undoStack = new LinkedList<>();
-    private static final int MAX_UNDO = 50;
+    // 2026-08-09: 撤消缓冲 — 单级一次性，仅记录最近一次删除/清空内容
+    private String lastDeleted = null;
 
-    // 2026-07-29: 手动输入缓冲区，用于热词自动拆分学习
-    private StringBuilder manualInputBuffer = new StringBuilder();
+    // [热词拆分-2026-08-24] 手动输入缓冲区 — 记录上屏单位序列，用于热词最小词+组合学习
+    // [热词编码修正-2026-11-02] 元素由 String 升级为 InputUnit：除文本外还保存
+    // 用户实际输入的拼音，使热词入库按真实读音编码，多音字不再写错位。
+    private final List<InputUnit> manualInputBuffer = new ArrayList<>();
     private static final int MAX_BUFFER_LEN = 200;
 
-    // 2026-07-29: 语音输入
-    private boolean voiceInputActive = false;
-    private SherpaOnnxVoiceRecognizer sherpaRecognizer;
-    private Handler voiceHandler;
-    private Runnable voiceTimeoutTask;
-    private Runnable voiceStatusHideTask;
-    private int voiceCommittedLen = 0;
-    private View voiceKeyView;
-    private ValueAnimator voiceAnimator;
-    private static final int VOICE_TIMEOUT_MS = 60000;
-    // 2026-07-31: MainActivity 授权录音成功后通知输入法自动启动语音识别
-    public static final String ACTION_VOICE_PERMISSION_GRANTED = "com.ijiazhen.pinyin9x.VOICE_PERMISSION_GRANTED";
-    private BroadcastReceiver voicePermReceiver;
+    /**
+     * [热词编码修正-2026-11-02] 上屏单位。
+     * text    — 上屏的汉字串
+     * pinyins — 用户实际选定的拼音音节序列（逐字），长度应等于 text 长度；
+     *           拿不到时为 null，此时 splitAndLearn 回退到按字取最高频读音。
+     */
+    private static class InputUnit {
+        final String text;
+        final List<String> pinyins;
+        InputUnit(String text, List<String> pinyins) {
+            this.text = text;
+            this.pinyins = pinyins;
+        }
+    }
+    // [热词拆分-2026-08-24] 组合单位总长上限（与 FMM maxWordLen 一致）
+    private static final int MAX_COMBO_LEN = 6;
+
+    // [性能优化-2026-08-09] 通用主线程 Handler，用于异步加载剪切/收藏列表后回主线程更新 UI
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    // [性能优化-2026-11-18] 单线程后台执行器：串行执行所有词库写入（邻接学习/热词分词/组词），
+    // 避免阻塞 UI 线程造成打字卡顿。单线程保证写入顺序，SQLite + WAL 保证与 UI 读并发安全。
+    private static final java.util.concurrent.ExecutorService LEARN_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "ime-learn");
+                t.setPriority(Thread.NORM_PRIORITY - 1);
+                return t;
+            });
+
+    /** 提交一个词库写入任务到后台串行线程；任务内部异常不影响线程继续处理后续任务 */
+    private static void runOnLearnThread(Runnable task) {
+        try {
+            LEARN_EXECUTOR.execute(() -> {
+                try {
+                    task.run();
+                } catch (Throwable ignored) {
+                    // 学习失败不影响输入，静默丢弃
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // [移除语音-2026-09-25] 意图：全部去掉语音入口与识别模块
 
     // [移除热句功能-2026-08-05 05:27:52] 已删除热句渐进式补全状态变量及 lastCommitted
 
@@ -136,12 +171,26 @@ public class PinyinIME extends InputMethodService {
     private TextView pinyinText;
     private HorizontalScrollView candidateScroll;
     private LinearLayout candidateList;
+    // [性能优化-2026-11-18] 候选栏 TextView 复用池：避免每次按键 removeAllViews + new TextView
+    private final List<TextView> candidateViewPool = new ArrayList<>();
     private LinearLayout navBar;
     private FrameLayout keyboardContainer;
     private View currentKeyboard;
 
     // 各键盘视图（缓存）
-    private View kbPinyin, kbQwerty, kbSymbol, kbCursor, kbNumber, kbClipboard, kbFavorites, kbSettings;
+    private View kbPinyin, kbQwerty, kbSymbol, kbCursor, kbNumber, kbClipboard, kbFavorites;
+
+    // [修复-2026-12-22 11:55:00] 意图：九宫左列双态——标点 / 可滚动翻页拼音组合
+    private LinearLayout punctColumn, comboColumn, comboList, comboPager;
+    // [修复-2026-12-22 12:49:26] 意图：保存拼音九宫「撤消」按钮引用，按有无输入切换文案 撤消/重置
+    private KeyButton pinyinUndoBtn;
+    private ScrollView comboScroll;
+    private TextView comboPageInfo;
+    private int comboPage = 0;
+    private static final int COMBO_PAGE_SIZE = 8;   // 每页条数（翻页用，总条数不限制为5）
+    private static final int COMBO_ITEM_HEIGHT_DP = 40;
+    private static final int COMBO_MAX = 60;        // 左列最多展示组合数
+    private List<List<String>> currentCombos = new ArrayList<>();
 
     // 展开面板
     private View expandPanel;
@@ -178,12 +227,12 @@ public class PinyinIME extends InputMethodService {
                 if (cd != null && cd.getItemCount() > 0) {
                     CharSequence cs = cd.getItemAt(0).getText();
                     if (cs != null && cs.length() > 0) {
-                        // 1. 保存到应用内剪切列表
-                        clipDb.addClip(cs.toString());
+                        // 1. 保存到应用内剪切列表 — [性能优化-2026-11-18] 写库移到后台
+                        final String clipText = cs.toString();
+                        runOnLearnThread(() -> clipDb.addClip(clipText));
                         // 2. 立即清空系统剪切板，防止第三方读取
                         //    用 post 延迟，确保本次回调完成后再清空，避免递归
-                        if (voiceHandler == null) voiceHandler = new Handler(Looper.getMainLooper());
-                        voiceHandler.post(() -> {
+                        mainHandler.post(() -> {
                             try {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                                     cm.clearPrimaryClip();
@@ -195,22 +244,6 @@ public class PinyinIME extends InputMethodService {
                     }
                 }
             });
-        }
-        // 2026-07-31: 接收 MainActivity 授权录音成功通知，自动启动语音识别
-        voicePermReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                if (ACTION_VOICE_PERMISSION_GRANTED.equals(intent.getAction()) && !voiceInputActive) {
-                    startVoiceInput(voiceKeyView);
-                }
-            }
-        };
-        IntentFilter vf = new IntentFilter(ACTION_VOICE_PERMISSION_GRANTED);
-        // 2026-07-31: Android 13+ 动态注册广播必须指定导出标志，否则运行时抛 SecurityException
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(voicePermReceiver, vf, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(voicePermReceiver, vf);
         }
     }
 
@@ -259,42 +292,20 @@ public class PinyinIME extends InputMethodService {
     @Override
     public void onWindowHidden() {
         super.onWindowHidden();
-        if (currentMode == MODE_PINYIN) {
-            splitAndLearn();
-            // [增强邻接学习-2026-08-05] 收起键盘时兜底学习 段首词→后续短语（用户未输入标点的情况）
-            if (!segmentFirstWord.isEmpty()) {
-                learnAdjacencyFromScreen(getCurrentInputConnection(), segmentFirstWord);
-                segmentFirstWord = "";
-                segmentAfterFirst = "";
-                lastContext = "";
-            }
+        // [全模式自动学习-2026-09-16] 意图：收起键盘时不再限定拼音模式，任何模式都自动构建邻接词与用户热词
+        splitAndLearn();
+        // [增强邻接学习-2026-08-05] 收起键盘时兜底学习 段首词→后续短语（用户未输入标点的情况）
+        if (!segmentFirstWord.isEmpty()) {
+            learnAdjacencyFromScreen(getCurrentInputConnection(), segmentFirstWord);
+            segmentFirstWord = "";
+            segmentAfterFirst = "";
+            lastContext = "";
         }
     }
 
-    // 2026-07-29: 销毁时清理语音资源
     @Override
     public void onDestroy() {
         super.onDestroy();
-        // 2026-07-31: 注销权限通知广播
-        if (voicePermReceiver != null) {
-            try {
-                unregisterReceiver(voicePermReceiver);
-            } catch (Exception ignored) {}
-            voicePermReceiver = null;
-        }
-        // 2026-08-01: 销毁 Sherpa-ONNX 识别器
-        if (sherpaRecognizer != null) {
-            sherpaRecognizer.destroy();
-            sherpaRecognizer = null;
-        }
-        if (voiceInputActive) stopVoiceInput(); // 2026-08-01: 销毁时停止语音
-        // 2026-08-01: 清理延迟隐藏任务
-        if (voiceStatusHideTask != null && voiceHandler != null) {
-            voiceHandler.removeCallbacks(voiceStatusHideTask);
-            voiceStatusHideTask = null;
-        }
-        cancelVoiceTimeout();
-        stopVoiceAnimation();
     }
 
     // ====== UI 构建 ======
@@ -310,9 +321,9 @@ public class PinyinIME extends InputMethodService {
         // 导航栏
         buildNavBar(ctx);
 
-        // 键盘容器 — 统一 0.32 屏高度
+        // 键盘容器 — 统一 0.35 屏高度
         keyboardContainer = new FrameLayout(ctx);
-        int halfScreenHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.33f);
+        int halfScreenHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.35f);
         keyboardContainer.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, halfScreenHeight));
 
@@ -324,7 +335,6 @@ public class PinyinIME extends InputMethodService {
         kbNumber = buildNumberKeyboard(ctx);
         kbClipboard = buildClipboardPanel(ctx);
         kbFavorites = buildFavoritesPanel(ctx);
-        kbSettings = buildSettingsPanel(ctx);
 
         FrameLayout.LayoutParams kbLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
@@ -335,7 +345,6 @@ public class PinyinIME extends InputMethodService {
         keyboardContainer.addView(kbNumber, kbLp);
         keyboardContainer.addView(kbClipboard, kbLp);
         keyboardContainer.addView(kbFavorites, kbLp);
-        keyboardContainer.addView(kbSettings, kbLp);
 
         currentKeyboard = kbPinyin;
         switchToKeyboard(MODE_PINYIN);
@@ -355,36 +364,40 @@ public class PinyinIME extends InputMethodService {
         pinyinText = new TextView(ctx);
         pinyinText.setTextSize(15);
         pinyinText.setTextColor(COLOR_TEXT_DIM);
-        pinyinText.setMinHeight(dp(20));
+        // [拼音显示不下沉-2026-08-09] 垂直居中+增大最小高度，避免查找时拼音贴底被遮挡
+        pinyinText.setGravity(Gravity.CENTER_VERTICAL);
+        pinyinText.setMinHeight(dp(24));
 
         LinearLayout candidateRow = new LinearLayout(ctx);
         candidateRow.setOrientation(LinearLayout.HORIZONTAL);
         candidateRow.setGravity(Gravity.CENTER_VERTICAL);
 
         // 2026-07-29: 候选栏最左边添加收起键盘按钮
+        // [两侧边距调大一倍-2026-08-17] 收起键盘按钮左/右/上下 padding 翻倍，避免贴边按不到
         TextView hideBtn = new TextView(ctx);
         hideBtn.setText("\u24D2");
         hideBtn.setTextSize(18);
         hideBtn.setTextColor(COLOR_ACCENT);
-        hideBtn.setPadding(dp(12), dp(4), dp(4), dp(4));
+        hideBtn.setPadding(dp(24), dp(8), dp(8), dp(8));
         hideBtn.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
         hideBtn.setOnClickListener(v -> requestHideSelf(0));
 
         candidateScroll = new HorizontalScrollView(ctx);
         candidateScroll.setHorizontalScrollBarEnabled(false);
         candidateScroll.setLayoutParams(new LinearLayout.LayoutParams(
-            0, dp(38), 1));
+            0, dp(42), 1));
         candidateList = new LinearLayout(ctx);
         candidateList.setOrientation(LinearLayout.HORIZONTAL);
         candidateList.setGravity(Gravity.CENTER_VERTICAL);
         candidateScroll.addView(candidateList, new ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
 
+        // [两侧边距调大一倍-2026-08-17] 翻页按钮左/右/上下 padding 翻倍，避免贴边按不到
         TextView expandBtn = new TextView(ctx);
         expandBtn.setText("\u25BC");
         expandBtn.setTextSize(14);
         expandBtn.setTextColor(COLOR_ACCENT);
-        expandBtn.setPadding(dp(4), dp(4), dp(6), dp(4));
+        expandBtn.setPadding(dp(8), dp(8), dp(12), dp(8));
         expandBtn.setOnClickListener(v -> toggleExpand());
 
         candidateRow.addView(hideBtn);
@@ -407,27 +420,22 @@ public class PinyinIME extends InputMethodService {
         navRow.setBackgroundColor(COLOR_NAV_BG);
         navRow.setPadding(0, 0, 0, 0);
 
-        // 2026-08-02: 「设置」弹出子菜单，「说」语音录入
-        String[] labels = {"设置", "说", "光标", "英", "符", "数", "中"};
-        final int[] modes = {MODE_FAVORITES, MODE_CLIPBOARD, MODE_CURSOR, MODE_QWERTY, MODE_SYMBOL, MODE_NUMBER, MODE_PINYIN};
+        // [导航去收藏剪切平摊-2026-10-14 01:08] 意图：去掉收藏、剪切两个入口，工具间隔拉大并平摊整行
+        // [导航顺序调整-2026-11-18] 意图：保留光标入口，顺序调整为 光标 符 英 数 中
+        String[] labels = {"光标", "符", "英", "数", "中"};
+        final int[] modes = {MODE_CURSOR, MODE_SYMBOL, MODE_QWERTY, MODE_NUMBER, MODE_PINYIN};
 
         for (int i = 0; i < labels.length; i++) {
             final int mode = modes[i];
             TextView btn = new TextView(ctx);
             btn.setText(labels[i]);
-            btn.setTextSize(14);
+            // [导航字号放大-2026-09-16] 意图：导航工具栏字体放大至 20，提升可读性
+            btn.setTextSize(20);
             btn.setTextColor(COLOR_TEXT_DIM);
             btn.setGravity(Gravity.CENTER);
-            btn.setPadding(dp(2), dp(8), dp(2), dp(8));
-            // 2026-08-01: 「设置」弹出子菜单（收藏列表、剪切列表、语音录入）
-            if (i == 0) {
-                btn.setOnClickListener(v -> switchToKeyboard(MODE_SETTINGS));
-            } else if (i == 1) {
-                // 2026-08-02: 「说」语音录入按钮
-                btn.setOnClickListener(v -> voiceToggle(btn));
-            } else {
-                btn.setOnClickListener(v -> switchToKeyboard(mode));
-            }
+            // [导航间隔拉大-2026-10-14 01:08] 意图：左右 padding 由 2 增大到 12，工具项间距明显拉大
+            btn.setPadding(dp(12), dp(8), dp(12), dp(8));
+            btn.setOnClickListener(v -> switchToKeyboard(mode));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             navRow.addView(btn, lp);
             btn.setTag("nav_" + mode);
@@ -437,126 +445,9 @@ public class PinyinIME extends InputMethodService {
         rootView.addView(navBar);
     }
 
-    /**
-     * 2026-08-01: 设置弹出面板 — 整页铺开，和符号键盘一样
-     */
-    private View buildSettingsPanel(Context ctx) {
-        LinearLayout panel = new LinearLayout(ctx);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(16), dp(12), dp(16), dp(12));
-        panel.setBackgroundColor(COLOR_BG);
-
-        // 标题
-        TextView title = new TextView(ctx);
-        title.setText("功能面板");
-        title.setTextSize(16);
-        title.setTextColor(COLOR_TEXT);
-        title.setGravity(Gravity.CENTER);
-        title.setPadding(0, 0, 0, dp(12));
-        panel.addView(title);
-
-        // 收藏列表按钮
-        Button favBtn = makePanelButton(ctx, "收藏列表");
-        favBtn.setOnClickListener(v -> switchToKeyboard(MODE_FAVORITES));
-        panel.addView(favBtn);
-
-        // 剪切列表按钮
-        Button clipBtn = makePanelButton(ctx, "剪切列表");
-        clipBtn.setOnClickListener(v -> switchToKeyboard(MODE_CLIPBOARD));
-        panel.addView(clipBtn);
-
-        // 语音录入按钮 — 可切换开/关，激活时闪烁
-        Button settingsVoiceBtn = makePanelButton(ctx, "语音录入");
-        settingsVoiceBtn.setOnClickListener(v -> {
-            if (voiceInputActive) {
-                stopVoiceInput();
-                settingsVoiceBtn.setText("语音录入");
-                settingsVoiceBtn.setBackgroundColor(COLOR_KEY_BG);
-                settingsVoiceBtn.setTextColor(COLOR_TEXT);
-            } else {
-                settingsVoiceBtn.setBackgroundColor(COLOR_ACCENT);
-                settingsVoiceBtn.setTextColor(0xFFFFFFFF);
-                startVoiceInput(settingsVoiceBtn);
-                settingsVoiceBtn.setText("语音录入 ●");
-            }
-        });
-        panel.addView(settingsVoiceBtn);
-
-        // 2026-08-01: 如果此前已激活语音，恢复闪烁
-        if (voiceInputActive) {
-            settingsVoiceBtn.setBackgroundColor(COLOR_ACCENT);
-            settingsVoiceBtn.setTextColor(0xFFFFFFFF);
-            settingsVoiceBtn.setText("语音录入 ●");
-            voiceKeyView = settingsVoiceBtn;
-            startVoiceAnimation();
-        }
-
-        return panel;
-    }
-
-    /**
-     * 2026-08-01: 刷新设置面板中的语音按钮状态
-     */
-    private void refreshSettingsPanel() {
-        if (kbSettings == null) return;
-        // 重建设置面板以刷新语音按钮状态
-        LinearLayout parent = (LinearLayout) kbSettings;
-        parent.removeAllViews();
-
-        Context ctx = this;
-        TextView title = new TextView(ctx);
-        title.setText("功能面板");
-        title.setTextSize(16);
-        title.setTextColor(COLOR_TEXT);
-        title.setGravity(Gravity.CENTER);
-        title.setPadding(0, 0, 0, dp(12));
-        parent.addView(title);
-
-        Button favBtn = makePanelButton(ctx, "收藏列表");
-        favBtn.setOnClickListener(v -> switchToKeyboard(MODE_FAVORITES));
-        parent.addView(favBtn);
-
-        Button clipBtn = makePanelButton(ctx, "剪切列表");
-        clipBtn.setOnClickListener(v -> switchToKeyboard(MODE_CLIPBOARD));
-        parent.addView(clipBtn);
-
-        Button settingsVoiceBtn = makePanelButton(ctx, voiceInputActive ? "语音录入 ●" : "语音录入");
-        if (voiceInputActive) {
-            settingsVoiceBtn.setBackgroundColor(COLOR_ACCENT);
-            settingsVoiceBtn.setTextColor(0xFFFFFFFF);
-            voiceKeyView = settingsVoiceBtn;
-            startVoiceAnimation();
-        }
-        settingsVoiceBtn.setOnClickListener(v -> {
-            if (voiceInputActive) {
-                stopVoiceInput();
-                parent.removeAllViews();
-                refreshSettingsPanel();
-            } else {
-                settingsVoiceBtn.setBackgroundColor(COLOR_ACCENT);
-                settingsVoiceBtn.setTextColor(0xFFFFFFFF);
-                startVoiceInput(settingsVoiceBtn);
-                settingsVoiceBtn.setText("语音录入 ●");
-            }
-        });
-        parent.addView(settingsVoiceBtn);
-    }
-
-    private Button makePanelButton(Context ctx, String text) {
-        Button btn = new Button(ctx);
-        btn.setText(text);
-        btn.setTextSize(15);
-        btn.setTextColor(COLOR_TEXT);
-        btn.setAllCaps(false);
-        btn.setPadding(dp(16), dp(14), dp(16), dp(14));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 0, 0, dp(10));
-        btn.setLayoutParams(lp);
-        return btn;
-    }
-
     private void switchToKeyboard(int mode) {
+        // [全模式自动学习-2026-09-16] 意图：切换键盘即视为一段输入结束，先落盘当前缓冲，确保任何模式下都自动构建邻接词与用户热词
+        splitAndLearn();
         // 2026-08-05 02:40: 切换键盘时取消候选栏确认状态
         cancelCandidateConfirm();
         currentMode = mode;
@@ -572,14 +463,7 @@ public class PinyinIME extends InputMethodService {
         kbNumber.setVisibility(mode == MODE_NUMBER ? View.VISIBLE : View.GONE);
         kbClipboard.setVisibility(mode == MODE_CLIPBOARD ? View.VISIBLE : View.GONE);
         kbFavorites.setVisibility(mode == MODE_FAVORITES ? View.VISIBLE : View.GONE);
-        kbSettings.setVisibility(mode == MODE_SETTINGS ? View.VISIBLE : View.GONE);
 
-        // 2026-08-01: 更新导航栏高亮
-        // 切换键盘时：如果不是切到设置面板，停止语音并隐藏状态提示
-        if (voiceInputActive && mode != MODE_SETTINGS) {
-            stopVoiceInput();
-            hideVoiceStatus();
-        }
         LinearLayout navRow = (LinearLayout) navBar.getChildAt(0);
         for (int i = 0; i < navRow.getChildCount(); i++) {
             TextView btn = (TextView) navRow.getChildAt(i);
@@ -601,7 +485,6 @@ public class PinyinIME extends InputMethodService {
         }
         isComposing = false;
         composingDigitStr = null;
-        composingPinyinOptions = null;
         composingPinyins = null;
         composingChars = null;
         composingIndex = 0;
@@ -614,49 +497,116 @@ public class PinyinIME extends InputMethodService {
         if (mode == MODE_FAVORITES) refreshFavoritesList();
         // 2026-07-27: 切换到符号键盘时刷新内容，修复空白bug
         if (mode == MODE_SYMBOL) refreshSymbolKeyboard();
-        if (mode == MODE_SETTINGS) refreshSettingsPanel();
 
         updateShiftVisual();
     }
 
     // ====== 键盘构建 (使用嵌套 LinearLayout，行业推荐做法) ======
     // 2026-07-28 T010+T011+T012: 重构为5×4面板，左侧标点列+底部功能键
+    // [修复-2026-12-22 11:55:00] 意图：保持5×4几何不变，把左一列改为双态容器
+    //   （标点态 / 拼音组合态）；组合态可滚动翻页，纯文字渲染，不引入 bitmap。
     private View buildPinyinKeyboard(Context ctx) {
         LinearLayout kb = new LinearLayout(ctx);
-        kb.setOrientation(LinearLayout.VERTICAL);
+        kb.setOrientation(LinearLayout.HORIZONTAL);
         kb.setPadding(dp(2), dp(2), dp(2), dp(2));
 
         // 2026-07-29: 隐藏数字2~9，只显示字母
         String[] t9digits = {"@","2","3","4","5","6","7","8","9"};
         String[] t9labels = {"@","abc","def","ghi","jkl","mno","pqrs","tuv","wxyz"};
         String[] puncts = {"，", "。", "？", "：", "（）"};
-        int[] rows5 = {0, 1, 2, 3, 4};
 
-        for (int r : rows5) {
-            LinearLayout row = new LinearLayout(ctx);
-            row.setOrientation(LinearLayout.HORIZONTAL);
+        // ---- 左一列：符号列 / 拼音组合列 互斥切换 ----
+        // [修复-2026-12-22 12:37:37] 意图：按用户确认恢复 FrameLayout 叠放互斥方案——
+        //   有输入且组合非空显示组合列，无输入/上屏后显示符号列；两列不同屏。
+        FrameLayout leftSlot = new FrameLayout(ctx);
 
-            // 左侧标点键
+        // 符号列：原有标点键逻辑原样保留
+        punctColumn = new LinearLayout(ctx);
+        punctColumn.setOrientation(LinearLayout.VERTICAL);
+        for (int r = 0; r < 5; r++) {
             final String punct = puncts[r];
             KeyButton punctBtn = makeKey(ctx, punct, null, COLOR_KEY_BG);
             punctBtn.setOnClickListener(v -> {
                 commitText(punct);
                 splitAndLearn();
             });
-            row.addView(punctBtn, keyLp(1));
+            // [修复-2026-12-22 12:35:00] 意图：符号列是竖直布局，keyLp(1) 的宽度为 0 会把符号键压成 0 宽
+            // （weight 在竖直布局只作用于高度），导致符号一直看不见。改为 MATCH_PARENT 宽让符号正常显示。
+            LinearLayout.LayoutParams punctLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+            punctLp.setMargins(dp(1), dp(1), dp(1), dp(1));
+            punctColumn.addView(punctBtn, punctLp);
+        }
+        // [修复-2026-12-22 12:37:37] 意图：改回 FrameLayout 叠放参数，符号列占满整列
+        leftSlot.addView(punctColumn, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // 组合态：可滚动列表 + 底部翻页条（全量展示，不限制5条）
+        comboColumn = new LinearLayout(ctx);
+        comboColumn.setOrientation(LinearLayout.VERTICAL);
+        comboColumn.setVisibility(View.GONE);
+        comboScroll = new ScrollView(ctx);
+        comboList = new LinearLayout(ctx);
+        comboList.setOrientation(LinearLayout.VERTICAL);
+        comboScroll.addView(comboList, new ScrollView.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // [修复-2026-12-22 11:55:00] 意图：手动滚动时同步页码指示
+        comboScroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
+            int page = y / (COMBO_PAGE_SIZE * dp(COMBO_ITEM_HEIGHT_DP));
+            if (page != comboPage) {
+                comboPage = page;
+                updateComboPageInfo();
+            }
+        });
+        comboColumn.addView(comboScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        comboPager = new LinearLayout(ctx);
+        comboPager.setOrientation(LinearLayout.HORIZONTAL);
+        TextView prevBtn = new TextView(ctx);
+        prevBtn.setText("‹");
+        prevBtn.setTextSize(18);
+        prevBtn.setTextColor(COLOR_TEXT_BRIGHT);
+        prevBtn.setGravity(Gravity.CENTER);
+        prevBtn.setOnClickListener(v -> scrollComboPage(-1));
+        comboPager.addView(prevBtn, new LinearLayout.LayoutParams(0, dp(28), 1));
+        comboPageInfo = new TextView(ctx);
+        comboPageInfo.setText("1/1");
+        comboPageInfo.setTextSize(12);
+        comboPageInfo.setTextColor(COLOR_TEXT_DIM);
+        comboPageInfo.setGravity(Gravity.CENTER);
+        comboPager.addView(comboPageInfo, new LinearLayout.LayoutParams(0, dp(28), 2));
+        TextView nextBtn = new TextView(ctx);
+        nextBtn.setText("›");
+        nextBtn.setTextSize(18);
+        nextBtn.setTextColor(COLOR_TEXT_BRIGHT);
+        nextBtn.setGravity(Gravity.CENTER);
+        nextBtn.setOnClickListener(v -> scrollComboPage(1));
+        comboPager.addView(nextBtn, new LinearLayout.LayoutParams(0, dp(28), 1));
+        comboColumn.addView(comboPager, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(28)));
+
+        // [修复-2026-12-22 12:37:37] 意图：改回 FrameLayout 叠放参数，组合列与符号列互斥
+        leftSlot.addView(comboColumn, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        kb.addView(leftSlot, new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        // ---- 右侧3列：保持原有5行 × 3键布局与全部按键逻辑 ----
+        LinearLayout rightGrid = new LinearLayout(ctx);
+        rightGrid.setOrientation(LinearLayout.VERTICAL);
+        for (int r = 0; r < 5; r++) {
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
             if (r < 3) {
-                // T9 数字行: 左侧标点 + 3个字母键
+                // T9 数字行: 3个字母键
                 for (int c = 0; c < 3; c++) {
                     int idx = r * 3 + c;
                     KeyButton btn = makeKey(ctx, t9labels[idx], null, COLOR_KEY_BG);
                     if (idx == 0) {
-                        // 2026-07-29: 键1改为语音输入，短按@，长按切换语音
-                        btn.setLabel("@", null);
-                        btn.setLongClickable(true);
-                        btn.setOnClickListener(v -> commitText("@"));
-                        btn.setOnLongClickListener(v -> { voiceToggle(btn); return true; });
-                        voiceKeyView = btn;
+                        // [九键@与空格交换-2026-11-18] 原 @ 位改为空格键，用空白表示
+                        btn.setLabel("", null);
+                        btn.setOnClickListener(v -> onSpace());
                     } else {
                         final String digit = t9digits[idx];
                         btn.setOnClickListener(v -> onT9Digit(digit));
@@ -666,33 +616,35 @@ public class PinyinIME extends InputMethodService {
                     row.addView(btn, keyLp(1));
                 }
             } else if (r == 3) {
-                // 第四行: 撤消 | 清空 | 删除
-                KeyButton undoBtn = makeKey(ctx, "撤消", null, COLOR_KEY_BG);
-                undoBtn.setOnClickListener(v -> onUndo());
-                row.addView(undoBtn, keyLp(1));
+                // 2026-08-09: 第四行 清空 | 撤消 | 删除（交换撤消/清空位置）
                 KeyButton clearBtn = makeKey(ctx, "清空", null, COLOR_KEY_BG);
                 clearBtn.setOnClickListener(v -> onClear());
                 row.addView(clearBtn, keyLp(1));
+                KeyButton undoBtn = makeKey(ctx, "撤消", null, COLOR_KEY_BG);
+                undoBtn.setOnClickListener(v -> onUndo());
+                // [修复-2026-12-22 12:49:26] 意图：保存引用，供 updateCandidates 按有无输入切换文案
+                pinyinUndoBtn = undoBtn;
+                row.addView(undoBtn, keyLp(1));
                 KeyButton delBtn = makeKey(ctx, "删除", null, COLOR_KEY_BG);
                 delBtn.setOnClickListener(v -> onBackspace());
                 row.addView(delBtn, keyLp(1));
             } else {
-                // 第五行: 空格 | 换行 | 查找
-                KeyButton spaceBtn = makeKey(ctx, "空格", null, COLOR_KEY_BG);
-                spaceBtn.setOnClickListener(v -> onSpace());
-                row.addView(spaceBtn, keyLp(1));
+                // 第五行: [九键@与空格交换-2026-11-18] @ | 换行 | 查找
+                KeyButton atBtn = makeKey(ctx, "@", null, COLOR_KEY_BG);
+                atBtn.setOnClickListener(v -> commitText("@"));
+                row.addView(atBtn, keyLp(1));
                 KeyButton newlineBtn = makeKey(ctx, "\u21B5", null, COLOR_KEY_BG);
-                newlineBtn.setOnClickListener(v -> {
-                    commitText("\n");
-                    splitAndLearn();
-                });
+                // [换行触发发送-2026-09-16] 意图：中文换行键优先触发输入框动作（发送/搜索/完成），无动作则提交换行
+                newlineBtn.setOnClickListener(v -> commitEnterOrAction());
                 row.addView(newlineBtn, keyLp(1));
                 KeyButton searchBtn = makeKey(ctx, "查找", null, COLOR_KEY_BG);
                 searchBtn.setOnClickListener(v -> doWordSearch());
                 row.addView(searchBtn, keyLp(1));
             }
-            kb.addView(row);
+            rightGrid.addView(row);
         }
+        kb.addView(rightGrid, new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.MATCH_PARENT, 3));
 
         return kb;
     }
@@ -741,17 +693,17 @@ public class PinyinIME extends InputMethodService {
         row3.addView(commaBtn2, keyLp(1));
         kb.addView(row3);
 
-        // Row 4
+        // Row 4 [英文键盘交换替换-2026-10-14 01:08] 意图：清空↔粘贴交换后粘贴改为对括号()，删除↔光标交换后光标改为半角问号?
         LinearLayout row4 = new LinearLayout(ctx);
         row4.setOrientation(LinearLayout.HORIZONTAL);
 
-        KeyButton delBtn = makeKey(ctx, "\u5220\u9664", null, COLOR_KEY_BG);
-        delBtn.setOnClickListener(v -> onBackspace());
-        row4.addView(delBtn, keyLp(1));
+        KeyButton questionBtn = makeKey(ctx, "?", null, COLOR_KEY_BG);
+        questionBtn.setOnClickListener(v -> onQwertyKey("?"));
+        row4.addView(questionBtn, keyLp(1));
 
-        KeyButton clearBtn2 = makeKey(ctx, "\u6e05\u7a7a", null, COLOR_KEY_BG);
-        clearBtn2.setOnClickListener(v -> onClear());
-        row4.addView(clearBtn2, keyLp(1));
+        KeyButton bracketBtn = makeKey(ctx, "()", null, COLOR_KEY_BG);
+        bracketBtn.setOnClickListener(v -> commitSymbol("("));
+        row4.addView(bracketBtn, keyLp(1));
 
         KeyButton spaceBtn2 = makeKey(ctx, "空格", null, COLOR_KEY_BG);
         spaceBtn2.setOnClickListener(v -> onSpace());
@@ -766,16 +718,18 @@ public class PinyinIME extends InputMethodService {
         row4.addView(enterBtn, keyLp(1));
         kb.addView(row4);
 
-        // Row 5: 撤销 剪切 复制 粘贴 光标操控
+        // Row 5: 撤消 剪切 复制 清空 删除
         LinearLayout row5 = new LinearLayout(ctx);
         row5.setOrientation(LinearLayout.HORIZONTAL);
         addCursorKey(row5, ctx, "\u64a4\u6d88", 16, 1);
         addCursorKey(row5, ctx, "\u526a\u5207", 12, 1);
         addCursorKey(row5, ctx, "\u590d\u5236", 13, 1);
-        addCursorKey(row5, ctx, "\u7c98\u8d34", 14, 1);
-        KeyButton cursorBtn = makeKey(ctx, "\u5149\u6807", null, COLOR_KEY_BG);
-        cursorBtn.setOnClickListener(v -> switchToKeyboard(MODE_CURSOR));
-        row5.addView(cursorBtn, keyLp(1));
+        KeyButton clearBtn2 = makeKey(ctx, "\u6e05\u7a7a", null, COLOR_KEY_BG);
+        clearBtn2.setOnClickListener(v -> onClear());
+        row5.addView(clearBtn2, keyLp(1));
+        KeyButton delBtn = makeKey(ctx, "\u5220\u9664", null, COLOR_KEY_BG);
+        delBtn.setOnClickListener(v -> onBackspace());
+        row5.addView(delBtn, keyLp(1));
         kb.addView(row5);
 
         return kb;
@@ -953,7 +907,8 @@ public class PinyinIME extends InputMethodService {
         clearBtn5.setOnClickListener(v -> onClear());
         r5.addView(clearBtn5, keyLp(1));
         KeyButton newlineBtn = makeKey(ctx, "\u21B5", null, COLOR_KEY_BG);
-        newlineBtn.setOnClickListener(v -> commitText("\n"));
+        // [换行触发发送-2026-09-16] 意图：光标键盘换行键优先触发输入框动作，无动作则提交换行
+        newlineBtn.setOnClickListener(v -> commitEnterOrAction());
         r5.addView(newlineBtn, keyLp(1));
         kb.addView(r5);
 
@@ -996,7 +951,8 @@ public class PinyinIME extends InputMethodService {
                 delBtn.setOnClickListener(v -> onBackspace());
                 row.addView(delBtn, keyLp(1));
                 KeyButton newlineBtn = makeKey(ctx, "\u21B5", null, COLOR_KEY_BG);
-                newlineBtn.setOnClickListener(v -> commitText("\n"));
+                // [换行触发发送-2026-09-16] 意图：数字键盘换行键优先触发输入框动作，无发送动作则提交换行
+                newlineBtn.setOnClickListener(v -> commitEnterOrAction());
                 row.addView(newlineBtn, keyLp(1));
                 kb.addView(row);
                 continue;
@@ -1039,8 +995,22 @@ public class PinyinIME extends InputMethodService {
         LinearLayout panel = new LinearLayout(ctx);
         panel.setOrientation(LinearLayout.VERTICAL);
 
-        ScrollView scroll = new ScrollView(ctx);
+        final ScrollView scroll = new ScrollView(ctx);
         scroll.setFillViewport(true);
+        scroll.setTag("clip_scroll");
+        // 2026-08-09: 滚动到底自动加载下一页
+        scroll.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            if (scroll.getChildAt(0) == null) return;
+            if (clipLoading) return;
+            View inner = scroll.getChildAt(0);
+            int sy = scroll.getScrollY();
+            int h = scroll.getHeight();
+            int ch = inner.getHeight();
+            if (sy + h >= ch - dp(8)) {
+                clipPage++;
+                appendClipboardPage();
+            }
+        });
         LinearLayout listContainer = new LinearLayout(ctx);
         listContainer.setOrientation(LinearLayout.VERTICAL);
         listContainer.setTag("clip_list");
@@ -1057,8 +1027,22 @@ public class PinyinIME extends InputMethodService {
         LinearLayout panel = new LinearLayout(ctx);
         panel.setOrientation(LinearLayout.VERTICAL);
 
-        ScrollView scroll = new ScrollView(ctx);
+        final ScrollView scroll = new ScrollView(ctx);
         scroll.setFillViewport(true);
+        scroll.setTag("fav_scroll");
+        // 2026-08-09: 滚动到底自动加载下一页
+        scroll.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            if (scroll.getChildAt(0) == null) return;
+            if (favLoading) return;
+            View inner = scroll.getChildAt(0);
+            int sy = scroll.getScrollY();
+            int h = scroll.getHeight();
+            int ch = inner.getHeight();
+            if (sy + h >= ch - dp(8)) {
+                favPage++;
+                appendFavoritesPage();
+            }
+        });
         LinearLayout listContainer = new LinearLayout(ctx);
         listContainer.setOrientation(LinearLayout.VERTICAL);
         listContainer.setTag("fav_list");
@@ -1228,15 +1212,35 @@ public class PinyinIME extends InputMethodService {
             candidates.clear();
             updateCandidates();
         }
-        commitText("\n");
+        // [换行触发发送-2026-09-16] 意图：英文换行键优先触发输入框动作，无动作则提交换行
+        commitEnterOrAction();
+    }
+
+    // [换行触发发送-2026-09-16] 意图：中文/数字/英文换行键统一入口
+    // 输入框存在发送/搜索/完成等 IME 动作时触发该动作，否则回退为提交换行
+    private void commitEnterOrAction() {
+        EditorInfo info = getCurrentInputEditorInfo();
+        boolean hasAction = false;
+        if (info != null && (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0) {
+            int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+            hasAction = action != EditorInfo.IME_ACTION_NONE
+                && action != EditorInfo.IME_ACTION_UNSPECIFIED;
+        }
+        if (hasAction) {
+            splitAndLearn();
+            sendDefaultEditorAction(true);
+        } else {
+            commitText("\n");
+        }
     }
 
     private void onBackspace() {
         if (isComposing) {
-            if (composingPinyinOptions != null && composingPinyins.size() < composingPinyinOptions.size()) {
+            if (inPinyinSelectionPhase()) {
                 if (!composingPinyins.isEmpty()) {
                     composingPinyins.remove(composingPinyins.size() - 1);
                     composingIndex = composingPinyins.size();
+                    composingExpandPage = 0;
                     showComposingPhase();
                 } else {
                     isComposing = false;
@@ -1264,13 +1268,12 @@ public class PinyinIME extends InputMethodService {
             candidates = PinyinEngine.getCandidates(pinyinDigits.toString());
             updateCandidates();
         } else {
-            // 2026-07-29: 删除前将内容加入撤消栈
+            // [删除恢复累积-2026-08-09] 每次删除都前插累积到撤销缓冲，支持本次会话全部恢复
             InputConnection ic = getCurrentInputConnection();
             if (ic != null) {
                 CharSequence deleted = ic.getTextBeforeCursor(1, 0);
                 if (deleted != null && deleted.length() > 0) {
-                    undoStack.addFirst(deleted.toString());
-                    if (undoStack.size() > MAX_UNDO) undoStack.removeLast();
+                    lastDeleted = deleted.toString() + (lastDeleted != null ? lastDeleted : "");
                 }
                 ic.deleteSurroundingText(1, 0);
             }
@@ -1405,17 +1408,15 @@ public class PinyinIME extends InputMethodService {
     private void onCursorDelete() {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
-        // 2026-07-29: 删除前将内容加入撤消栈
+        // [删除恢复累积-2026-08-09] 每次删除都前插累积到撤销缓冲
         CharSequence sel = ic.getSelectedText(0);
         if (sel != null && sel.length() > 0) {
-            undoStack.addFirst(sel.toString());
-            if (undoStack.size() > MAX_UNDO) undoStack.removeLast();
+            lastDeleted = sel.toString() + (lastDeleted != null ? lastDeleted : "");
             ic.commitText("", 1);
         } else {
             CharSequence before = ic.getTextBeforeCursor(1, 0);
             if (before != null && before.length() > 0) {
-                undoStack.addFirst(before.toString());
-                if (undoStack.size() > MAX_UNDO) undoStack.removeLast();
+                lastDeleted = before.toString() + (lastDeleted != null ? lastDeleted : "");
             }
             ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
         }
@@ -1429,55 +1430,75 @@ public class PinyinIME extends InputMethodService {
 
     // ====== 文本操作 ======
     private void commitText(String text) {
+        // [热词编码修正-2026-11-02] 捕获本次上屏对应的「用户实际拼音序列」：
+        // 组词(三步上栏)路径下 composingPinyins 即用户逐字选定的音节，可直接用于编码；
+        // 普通候选路径只有整串数字、无法逐字对应，交由 splitAndLearn 兜底。
+        List<String> pys = (isComposing && composingPinyins != null && !composingPinyins.isEmpty())
+                ? new ArrayList<>(composingPinyins) : null;
+        commitText(text, pys);
+    }
+
+    /** [热词编码修正-2026-11-02] 带「用户实际拼音」的上屏入口，供自动学习精确编码 */
+    private void commitText(String text, List<String> pinyins) {
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
             ic.commitText(text, 1);
         }
+        // [删除恢复累积-2026-08-09] 用户上屏新文本时清空撤销缓冲（撤销操作已在调用前清空，不会误触）
+        lastDeleted = null;
         // [移除热句功能-2026-08-05 05:27:52] 已删除 lastCommitted 赋值（仅供热句匹配）
         // 2026-08-02: 统一热词学习逻辑 — 非标点文本追加到缓冲区，标点触发分词
         if (!isPunctuationOnly(text)) {
-            // 拼音模式和数字模式都追加（数字如"2"也要进buffer，保证"预留2周"完整学习）
-            if (currentMode == MODE_PINYIN || currentMode == MODE_NUMBER) {
-                if (manualInputBuffer.length() + text.length() > MAX_BUFFER_LEN) {
-                    splitAndLearn();
-                }
-                manualInputBuffer.append(text);
+            // [全模式自动学习-2026-09-16] 意图：用户所有输入都进入热词/邻接学习缓冲，不再区分键盘模式
+            // 说明：中文/数字经 splitAndLearn 入库为热词；英文因 isAllChinese 过滤，仅参与邻接学习
+            if (manualInputBufferTotalLen() + text.length() > MAX_BUFFER_LEN) {
+                splitAndLearn();
             }
-            // 2026-08-02: N-Gram 逐词邻接学习 — 记录上一个词→本次词
-            if (!lastContext.isEmpty()) {
-                DictDBHelper db = DictDBHelper.getInstance();
-                if (db != null) db.learnAdjacency(lastContext, text);
-            }
-            // [逐字拆分学习-2026-08-05] 多字词内部逐字建立邻接关系，碎片化到单字级
-            // 例如上屏"看了吗" → 学习 资料→看、看→了、了→吗
-            if (text.length() >= 2 && isAllChinese(text)) {
-                DictDBHelper db = DictDBHelper.getInstance();
-                if (db != null) {
-                    // 上一词的末字 → 本次首字
-                    if (!lastContext.isEmpty()) {
-                        String lastChar = lastContext.substring(lastContext.length() - 1);
-                        String firstChar = text.substring(0, 1);
-                        db.learnAdjacency(lastChar, firstChar);
-                    }
-                    // 本次内部逐字
-                    for (int i = 0; i < text.length() - 1; i++) {
-                        db.learnAdjacency(text.substring(i, i + 1), text.substring(i + 1, i + 2));
-                    }
-                }
-            }
-            // 记录本段第一个词（用于标点触发时的短语学习）
+            manualInputBuffer.add(new InputUnit(text, pinyins));
+            // [性能优化-2026-11-18] 邻接学习：先在 UI 线程更新内存状态并捕获快照，
+            // 所有 SQLite 写入提交到后台串行线程，消除打字时的同步写库阻塞。
+            // 内存状态（lastContext/segmentFirstWord/segmentAfterFirst）仍在主线程维护，
+            // 保证连续上屏的语义与异步前完全一致。
+            final String prevContext = lastContext;   // 上一次上屏文本（快照）
+            final String committed = text;            // 本次上屏文本
+            final boolean multiChinese = text.length() >= 2 && isAllChinese(text);
+
+            // 记录本段第一个词（用于标点触发时的短语学习）— 内存状态留主线程
+            final String segFirst;
+            final String segAfter;
             if (segmentFirstWord.isEmpty()) {
                 segmentFirstWord = text;
                 segmentAfterFirst = "";
+                segFirst = null;
+                segAfter = null;
             } else if (!text.equals(segmentFirstWord)) {
                 // [增强邻接学习-2026-08-05] 累计段首词之后的文本，学习 段首词→后续完整短语
-                // 例如: 上屏"宝妈"后接着上屏"你预产期是什么时候" → 学习 宝妈→你预产期是什么时候
                 segmentAfterFirst += text;
-                if (segmentAfterFirst.length() >= 2) {
-                    DictDBHelper db = DictDBHelper.getInstance();
-                    if (db != null) db.learnAdjacency(segmentFirstWord, segmentAfterFirst);
-                }
+                segFirst = segmentFirstWord;
+                segAfter = segmentAfterFirst.length() >= 2 ? segmentAfterFirst : null;
+            } else {
+                segFirst = null;
+                segAfter = null;
             }
+
+            runOnLearnThread(() -> {
+                DictDBHelper db = DictDBHelper.getInstance();
+                if (db == null) return;
+                // 上一个词 → 本次词
+                if (!prevContext.isEmpty()) db.learnAdjacency(prevContext, committed);
+                // [逐字拆分学习-2026-08-05] 多字词内部逐字建立邻接关系
+                if (multiChinese) {
+                    if (!prevContext.isEmpty()) {
+                        db.learnAdjacency(prevContext.substring(prevContext.length() - 1),
+                                committed.substring(0, 1));
+                    }
+                    for (int i = 0; i < committed.length() - 1; i++) {
+                        db.learnAdjacency(committed.substring(i, i + 1), committed.substring(i + 1, i + 2));
+                    }
+                }
+                // 段首词 → 后续完整短语
+                if (segFirst != null && segAfter != null) db.learnAdjacency(segFirst, segAfter);
+            });
             // 更新上下文为本次文本（只保留末尾4字，防止过长）
             if (text.length() > 4) {
                 lastContext = text.substring(text.length() - 4);
@@ -1546,8 +1567,13 @@ public class PinyinIME extends InputMethodService {
         if (ctxPos >= 0 && ctxPos + firstWord.length() < phrase.length()) {
             String nextPhrase = phrase.substring(ctxPos + firstWord.length());
             if (nextPhrase.length() >= 2) {
-                DictDBHelper db = DictDBHelper.getInstance();
-                if (db != null) db.learnAdjacency(firstWord, nextPhrase);
+                // [性能优化-2026-11-18] 屏幕文本已读取完毕，写库移到后台线程
+                final String fw = firstWord;
+                final String np = nextPhrase;
+                runOnLearnThread(() -> {
+                    DictDBHelper db = DictDBHelper.getInstance();
+                    if (db != null) db.learnAdjacency(fw, np);
+                });
             }
         }
     }
@@ -1583,31 +1609,29 @@ public class PinyinIME extends InputMethodService {
     }
 
     private void onUndo() {
-        // 2026-07-29: 优先从 undoStack 恢复删除的文字，其次回退拼音数字
-        if (!undoStack.isEmpty()) {
+        // [修复-2026-12-22 12:56:05] 意图：按钮文案「重置」时（有未上屏输入）一律清空输入栏恢复待机，
+        // 不执行撤消恢复；「撤消」时（待机无输入）才恢复最近删除内容。文案与行为用同一条件，语义一致。
+        boolean hasInput = isComposing || pinyinDigits.length() > 0;
+        if (!hasInput && lastDeleted != null) {
             onUndoCursor();
             return;
         }
+        // 清空候选栏、拼音、组词状态，恢复待输入
         if (isComposing) {
             isComposing = false;
-            composingPinyinOptions = null;
             composingPinyins = null;
             composingChars = null;
         }
-        if (pinyinDigits.length() > 0) {
-            int delCount = Math.min(3, pinyinDigits.length());
-            pinyinDigits.setLength(pinyinDigits.length() - delCount);
-            candidates = PinyinEngine.getCandidates(pinyinDigits.toString());
-        } else {
-            pinyinDigits.setLength(0);
-            candidates.clear();
-        }
+        pinyinDigits.setLength(0);
+        candidates.clear();
         candidatePage = 0;
         if (expandMode) {
             expandMode = false;
             if (expandPanel != null) expandPanel.setVisibility(View.GONE);
             if (currentKeyboard != null) currentKeyboard.setVisibility(View.VISIBLE);
         }
+        // [修复-2026-12-22 12:56:05] 意图：重置时一并清空撤销缓冲，避免下次误恢复本次之前的删除
+        lastDeleted = null;
         updateCandidates();
     }
 
@@ -1615,7 +1639,6 @@ public class PinyinIME extends InputMethodService {
         if (isComposing) {
             // 在组词模式下，清空相当于退出
             isComposing = false;
-            composingPinyinOptions = null;
             composingPinyins = null;
             composingChars = null;
             pinyinDigits.setLength(0);
@@ -1638,8 +1661,8 @@ public class PinyinIME extends InputMethodService {
             if (ic != null) {
                 CharSequence deleted = ic.getTextBeforeCursor(3, 0);
                 if (deleted != null && deleted.length() > 0) {
-                    undoStack.addFirst(deleted.toString());
-                    if (undoStack.size() > MAX_UNDO) undoStack.removeLast();
+                    // [删除恢复累积-2026-08-09] 前插累积到撤销缓冲
+                    lastDeleted = deleted.toString() + (lastDeleted != null ? lastDeleted : "");
                     ic.deleteSurroundingText(deleted.length(), 0);
                 }
             }
@@ -1647,39 +1670,140 @@ public class PinyinIME extends InputMethodService {
     }
 
     private void onUndoCursor() {
-        // 撤消上一次删除操作
-        if (undoStack.isEmpty()) return;
-        String text = undoStack.removeFirst();
+        // 2026-08-09: 单级一次性撤消 — 恢复最近一次删除内容后清空缓冲
+        if (lastDeleted == null) return;
+        String text = lastDeleted;
+        lastDeleted = null;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
             ic.commitText(text, 1);
         }
     }
 
-    // 2026-08-02: 自动拆分热词学习 — 基于 FMM 句法分词
-    private void splitAndLearn() {
-        String text = manualInputBuffer.toString();
-        manualInputBuffer.setLength(0);
-        if (text.length() < 2) return;
+    // [热词拆分-2026-08-24] 缓冲区累计字符数
+    private int manualInputBufferTotalLen() {
+        int len = 0;
+        for (InputUnit u : manualInputBuffer) {
+            if (u != null && u.text != null) len += u.text.length();
+        }
+        return len;
+    }
 
+    // [自动热词标准-2026-09-25] 意图：无论是否查找构词，用户输入都按 FMM 切词后生成热词
+    // 例：多一些人生机缘才好 → 多一些 / 人生 / 机缘 / 才好 + 相邻拼接 人生机缘
+    private void splitAndLearn() {
+        // [性能优化-2026-11-18] UI 线程只做缓冲快照与清理（纯内存，极快）；
+        // 耗时的 FMM 分词 + 拼音编码 + 批量 upsert 全部移到后台串行线程。
+        final List<InputUnit> units = new ArrayList<>(manualInputBuffer);
+        manualInputBuffer.clear();
+        if (units.isEmpty()) return;
+
+        StringBuilder sentence = new StringBuilder();
+        for (InputUnit u : units) {
+            if (u != null && u.text != null && isAllChinese(u.text)) sentence.append(u.text);
+        }
+        if (sentence.length() < 2) return;
+        final String sentenceStr = sentence.toString();
+
+        runOnLearnThread(() -> splitAndLearnOnBackground(units, sentenceStr));
+    }
+
+    /** 后台串行执行：FMM 分词 + 热词入库。所有参数均为不可变快照，无共享状态竞态。 */
+    private void splitAndLearnOnBackground(List<InputUnit> units, String sentenceStr) {
         DictDBHelper db = DictDBHelper.getInstance();
         if (db == null) return;
 
-        // 按标点符号分句
-        String[] sentences = text.split("[，。？！；：、…,!.?;:\\-\\s]+");
-        for (String sentence : sentences) {
-            if (sentence.length() < 2 || sentence.length() > 30) continue;
+        List<String> words = new ArrayList<>();
+        for (String s : db.segmentForHotWords(sentenceStr)) {
+            if (s.length() >= 2 && s.length() <= MAX_COMBO_LEN && isAllChinese(s)) {
+                words.add(s);
+            }
+        }
+        if (words.isEmpty()) return;
 
-            // 2026-08-02: 用 FMM 分词，只学习有意义的词组
-            List<String> words = db.segmentByFMM(sentence);
-            for (String word : words) {
-                if (word.length() < 2) continue; // 单字不作为热词
-                String digitSeq = PinyinEngine.toDigitSeq(word);
-                if (!digitSeq.isEmpty()) {
-                    db.upsertPhrase(digitSeq, word);
+        // [热词编码修正-2026-11-02] 关键修复：热词入库改用「用户实际输入的拼音」编码。
+        // 旧代码走 PinyinEngine.toDigitSeq(w)，逐字取最高频读音，多音字(全库534个)会写错位，
+        // 导致"写一次就能组词"对含多音字的词系统性失效（如 银行→yin xing、行业→xing ye）。
+        List<String> charDigits = perCharDigits(units);
+        int[] starts = wordStarts(sentenceStr, words);
+        boolean perCharOk = charDigits != null && starts != null
+                && charDigits.size() == sentenceStr.length();
+
+        // 1) 最小词：按其在整句中覆盖的字符区间取数字串
+        for (int i = 0; i < words.size(); i++) {
+            String w = words.get(i);
+            String d = perCharOk ? joinRange(charDigits, starts[i], w.length()) : null;
+            if (d == null || d.isEmpty()) d = PinyinEngine.toDigitSeq(w); // 兜底
+            if (!d.isEmpty()) db.upsertPhrase(d, w);
+        }
+
+        // 2) 相邻词组合：直接拼接各词的数字串
+        for (int i = 0; i < words.size(); i++) {
+            StringBuilder combo = new StringBuilder(words.get(i));
+            String comboDigits = perCharOk
+                    ? joinRange(charDigits, starts[i], words.get(i).length()) : null;
+            for (int j = i + 1; j < words.size(); j++) {
+                combo.append(words.get(j));
+                if (combo.length() > MAX_COMBO_LEN) break;
+                if (comboDigits != null) {
+                    // 仅拼接句中连续相邻的词，避免跨段乱拼
+                    if (starts[j] != starts[j - 1] + words.get(j - 1).length()) break;
+                    comboDigits = comboDigits + joinRange(charDigits, starts[j], words.get(j).length());
+                }
+                String comboTxt = combo.toString();
+                if (comboTxt.length() >= 2 && isAllChinese(comboTxt)) {
+                    String d = (comboDigits != null && !comboDigits.isEmpty())
+                            ? comboDigits : PinyinEngine.toDigitSeq(comboTxt); // 兜底
+                    if (!d.isEmpty()) db.upsertPhrase(d, comboTxt);
                 }
             }
         }
+    }
+
+    /**
+     * [热词编码修正-2026-11-02] 把各上屏单位展开成「逐字数字串」列表。
+     * 组词(三步上栏)路径下 composingPinyins 与 text 逐字对应，可精确编码多音字；
+     * 任一单位拿不到实际拼音时返回 null，由调用方回退到最高频读音兜底。
+     */
+    private List<String> perCharDigits(List<InputUnit> units) {
+        List<String> out = new ArrayList<>();
+        for (InputUnit u : units) {
+            if (u == null || u.text == null || u.text.isEmpty()) continue;
+            if (!isAllChinese(u.text)) return null;
+            if (u.pinyins == null || u.pinyins.size() != u.text.length()) return null;
+            for (String py : u.pinyins) {
+                if (py == null || py.isEmpty()) return null;
+                StringBuilder sb = new StringBuilder();
+                for (char c : py.toCharArray()) {
+                    int d = PinyinEngine.letterToDigit(c);
+                    if (d == 0) return null; // 非字母，放弃逐字映射
+                    sb.append(d);
+                }
+                out.add(sb.toString());
+            }
+        }
+        return out;
+    }
+
+    /** [热词编码修正-2026-11-02] 定位每个词在整句中的起始字符下标；失败返回 null */
+    private int[] wordStarts(String sentence, List<String> words) {
+        int[] starts = new int[words.size()];
+        int cursor = 0;
+        for (int i = 0; i < words.size(); i++) {
+            int p = sentence.indexOf(words.get(i), cursor);
+            if (p < 0) return null;
+            starts[i] = p;
+            cursor = p + words.get(i).length();
+        }
+        return starts;
+    }
+
+    /** [热词编码修正-2026-11-02] 取 [start, start+len) 区间的数字串并拼接 */
+    private String joinRange(List<String> charDigits, int start, int len) {
+        if (start < 0 || len <= 0 || start + len > charDigits.size()) return null;
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < len; k++) sb.append(charDigits.get(start + k));
+        return sb.toString();
     }
 
     // 2026-07-29: 判断是否全中文
@@ -1692,208 +1816,6 @@ public class PinyinIME extends InputMethodService {
     }
 
     // 2026-08-05 02:20: 已移除 isChineseOrDigit / isSentenceEnding / learnSentenceAsHot — 热句不再从用户输入自动学习，改为从剪切记录手动转化
-
-    // ====== 2026-08-01: 语音输入模块 (Sherpa-ONNX 流式引擎) ======
-
-    private void voiceToggle(View keyView) {
-        try {
-            Vibrator vb = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-            if (vb != null) vb.vibrate(50);
-        } catch (Exception ignored) {}
-        if (voiceInputActive) {
-            stopVoiceInput();
-        } else {
-            startVoiceInput(keyView);
-        }
-    }
-
-    private void ensureSherpaRecognizer() {
-        if (sherpaRecognizer == null) {
-            sherpaRecognizer = new SherpaOnnxVoiceRecognizer(this, new SherpaOnnxVoiceRecognizer.Listener() {
-                @Override
-                public void onReadyForSpeech() {
-                    if (!voiceInputActive) return;
-                    showVoiceStatus("正在聆听，请说话...", false);
-                    resetVoiceTimeout();
-                }
-
-                @Override
-                public void onPartialResult(String text) {
-                    if (!voiceInputActive) return;
-                    // partial 只预览到候选栏，不上屏，避免频繁删除重写导致卡顿
-                    showVoiceStatus("🗣 " + text, false);
-                    resetVoiceTimeout();
-                }
-
-                @Override
-                public void onFinalResult(String text) {
-                    if (!voiceInputActive) return;
-                    // final 结果直接上屏
-                    commitVoiceText(text);
-                    showVoiceStatus("✓ " + text, false);
-                    resetVoiceTimeout();
-                }
-
-                @Override
-                public void onError(String message) {
-                    if (!voiceInputActive) return;
-                    showVoiceStatus(message, true);
-                    stopVoiceInput();
-                    delayedHideVoiceStatus(3000);
-                }
-
-                });
-        }
-    }
-
-    private void startVoiceInput(View keyView) {
-        if (Build.VERSION.SDK_INT >= 23 &&
-            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            showVoiceStatus("需要录音权限，正在跳转授权...", true);
-            try {
-                Intent i = new Intent(PinyinIME.this, MainActivity.class);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-            } catch (Exception ignored) {}
-            delayedHideVoiceStatus(3000);
-            return;
-        }
-
-        voiceInputActive = true;
-        voiceKeyView = keyView;
-        voiceCommittedLen = 0;
-
-        if (voiceHandler == null) voiceHandler = new Handler(Looper.getMainLooper());
-
-        startVoiceAnimation();
-        ensureSherpaRecognizer();
-
-        if (sherpaRecognizer.isReady()) {
-            // 模型已就绪，直接开始监听
-            showVoiceStatus("正在聆听，请说话...", false);
-            sherpaRecognizer.startListening();
-            resetVoiceTimeout();
-        } else if (sherpaRecognizer.isInitializing()) {
-            // 模型正在初始化（可能是下载中）
-            showVoiceStatus("语音模型加载中，请稍候...", false);
-        } else {
-            // 需要初始化模型
-            showVoiceStatus("正在初始化语音模型...", false);
-            sherpaRecognizer.init();
-        }
-    }
-
-    private void stopVoiceInput() {
-        voiceInputActive = false;
-        stopVoiceAnimation();
-        cancelVoiceTimeout();
-
-        if (sherpaRecognizer != null) {
-            sherpaRecognizer.stopListening();
-        }
-
-        if (voiceCommittedLen > 0) {
-            splitAndLearn();
-            // 2026-08-05 02:20: 语音结束后不再自动学习热句，改为从剪切记录手动转化
-        }
-        voiceCommittedLen = 0;
-    }
-
-    private void commitVoiceText(String text) {
-        if (text == null || text.isEmpty()) return;
-        // 去除空格（中文不需要空格分隔）
-        text = text.replaceAll("\\s+", "");
-        if (text.isEmpty()) return;
-        InputConnection ic = getCurrentInputConnection();
-        if (ic == null) return;
-        ic.commitText(text, 1);
-        voiceCommittedLen += text.length();
-    }
-
-    // 2026-08-05 02:20: 已移除 learnVoiceSentenceAsHot — 语音结束后不再自动学习热句，改为从剪切记录手动转化
-    private void resetVoiceTimeout() {
-        cancelVoiceTimeout();
-        if (voiceHandler == null) return;
-        voiceTimeoutTask = () -> {
-            showVoiceStatus("60秒无语音，语音输入已自动退出", true);
-            stopVoiceInput();
-            delayedHideVoiceStatus(3000);
-        };
-        voiceHandler.postDelayed(voiceTimeoutTask, VOICE_TIMEOUT_MS);
-    }
-
-    private void cancelVoiceTimeout() {
-        if (voiceHandler != null && voiceTimeoutTask != null) {
-            voiceHandler.removeCallbacks(voiceTimeoutTask);
-            voiceTimeoutTask = null;
-        }
-    }
-
-    private void startVoiceAnimation() {
-        if (voiceKeyView == null) return;
-        stopVoiceAnimation();
-        voiceAnimator = ValueAnimator.ofArgb(COLOR_KEY_BG, COLOR_ACCENT, COLOR_KEY_BG);
-        voiceAnimator.setDuration(800);
-        voiceAnimator.setRepeatCount(ValueAnimator.INFINITE);
-        voiceAnimator.setRepeatMode(ValueAnimator.RESTART);
-        voiceAnimator.addUpdateListener(a -> {
-            if (voiceKeyView != null && voiceInputActive) {
-                voiceKeyView.setBackgroundColor((int) a.getAnimatedValue());
-            }
-        });
-        voiceAnimator.start();
-    }
-
-    private void stopVoiceAnimation() {
-        if (voiceAnimator != null) {
-            voiceAnimator.cancel();
-            voiceAnimator = null;
-        }
-        if (voiceKeyView != null) {
-            voiceKeyView.setBackgroundColor(COLOR_KEY_BG);
-        }
-    }
-
-    // 语音状态提示 — 直接显示在 pinyinText 上，不增加额外高度
-    private String savedPinyinDisplay = "";
-    private boolean voiceStatusActive = false;
-
-    private void showVoiceStatus(String text, boolean isError) {
-        if (pinyinText == null) return;
-        if (voiceStatusHideTask != null && voiceHandler != null) {
-            voiceHandler.removeCallbacks(voiceStatusHideTask);
-            voiceStatusHideTask = null;
-        }
-        if (!voiceStatusActive) {
-            savedPinyinDisplay = pinyinText.getText().toString();
-            voiceStatusActive = true;
-        }
-        pinyinText.setText(text);
-        pinyinText.setTextColor(isError ? 0xFFFF3B30 : COLOR_ACCENT);
-    }
-
-    private void delayedHideVoiceStatus(int delayMs) {
-        if (pinyinText == null || voiceHandler == null) return;
-        if (voiceStatusHideTask != null) {
-            voiceHandler.removeCallbacks(voiceStatusHideTask);
-        }
-        voiceStatusHideTask = () -> {
-            restorePinyinText();
-            voiceStatusHideTask = null;
-        };
-        voiceHandler.postDelayed(voiceStatusHideTask, delayMs);
-    }
-
-    private void hideVoiceStatus() {
-        restorePinyinText();
-    }
-
-    private void restorePinyinText() {
-        if (!voiceStatusActive) return;
-        voiceStatusActive = false;
-        pinyinText.setText(savedPinyinDisplay);
-        pinyinText.setTextColor(COLOR_TEXT_DIM);
-    }
 
     private void doWordSearch() {
         if (pinyinDigits.length() < 2) return;
@@ -1951,45 +1873,7 @@ public class PinyinIME extends InputMethodService {
         panel.setBackgroundColor(COLOR_BG);
         panel.setPadding(dp(4), dp(4), dp(4), dp(4));
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setPadding(0, dp(4), 0, dp(4));
-        header.setGravity(Gravity.CENTER_VERTICAL);
-
-        // 2026-07-31: 修复构建新词时第二个词无法翻页——增加明确的上一页/下一页按钮，不再依赖滚动触发
-        TextView prevBtn = new TextView(this);
-        prevBtn.setText("\u25C0");
-        prevBtn.setTag("expand_prev");
-        prevBtn.setTextSize(14);
-        prevBtn.setTextColor(COLOR_ACCENT);
-        prevBtn.setGravity(Gravity.CENTER);
-        prevBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
-        prevBtn.setOnClickListener(v -> onExpandPageChange(-1));
-        header.addView(prevBtn, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // 状态指示器
-        TextView statusTv = new TextView(this);
-        statusTv.setTag("expand_status");
-        statusTv.setTextSize(12);
-        statusTv.setTextColor(COLOR_TEXT_DIM);
-        statusTv.setGravity(Gravity.CENTER);
-        statusTv.setPadding(dp(4), dp(2), dp(4), dp(2));
-        header.addView(statusTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-
-        TextView nextBtn = new TextView(this);
-        nextBtn.setText("\u25B6");
-        nextBtn.setTag("expand_next");
-        nextBtn.setTextSize(14);
-        nextBtn.setTextColor(COLOR_ACCENT);
-        nextBtn.setGravity(Gravity.CENTER);
-        nextBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
-        nextBtn.setOnClickListener(v -> onExpandPageChange(1));
-        header.addView(nextBtn, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        panel.addView(header);
-
+        // [追加模式-2026-08-09] 展开面板只保留底部▼按钮，内容向下追加，滚动回看
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
         sv.setTag("expand_scroll");
@@ -2001,36 +1885,65 @@ public class PinyinIME extends InputMethodService {
         panel.addView(sv, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
+        // 底部：状态 + ▼按钮 水平排列
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setPadding(0, dp(4), 0, dp(4));
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+
+        // 状态指示器
+        TextView statusTv = new TextView(this);
+        statusTv.setTag("expand_status");
+        statusTv.setTextSize(12);
+        statusTv.setTextColor(COLOR_TEXT_DIM);
+        statusTv.setGravity(Gravity.CENTER);
+        statusTv.setPadding(dp(4), dp(2), dp(4), dp(2));
+        footer.addView(statusTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView nextBtn = new TextView(this);
+        nextBtn.setText("\u25BC");
+        nextBtn.setTag("expand_next");
+        nextBtn.setTextSize(20);
+        nextBtn.setTextColor(COLOR_ACCENT);
+        nextBtn.setGravity(Gravity.CENTER);
+        nextBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        nextBtn.setOnClickListener(v -> onExpandPageChange(1));
+        footer.addView(nextBtn, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        panel.addView(footer);
+
         panel.setVisibility(View.GONE);
         return panel;
     }
 
-    // 2026-07-31: 展开面板上一页/下一页按钮翻页，修复内容不满一屏时无法滚动翻页的问题
+    // [追加模式-2026-08-09] 展开面板只保留"下一页"追加，上一页通过滚动回看
     private void onExpandPageChange(int delta) {
+        if (delta < 0) return; // 上一页不做操作，已有内容在上方滚动即可
         if (isComposing) {
             int total;
-            if (composingPinyinOptions != null && composingPinyins.size() < composingPinyinOptions.size()) {
-                total = composingPinyinOptions.get(composingPinyins.size()).size();
+            if (inPinyinSelectionPhase()) {
+                total = PinyinEngine.getNextPinyinOptions(composingDigitStr, composingCoveredLen()).size();
             } else if (composingPinyins != null && !composingPinyins.isEmpty() && composingIndex < composingPinyins.size()) {
-                total = PinyinEngine.getCharCountByPinyin(composingPinyins.get(composingIndex));
+                total = PinyinEngine.getCharCountByPinyinFuzzy(composingPinyins.get(composingIndex));
             } else {
                 return;
             }
             int perPage = COMPOSING_EXPAND_LOAD;
             int maxPage = total == 0 ? 0 : (total - 1) / perPage;
-            int target = composingExpandPage + delta;
-            if (target < 0 || target > maxPage) return;
+            int target = composingExpandPage + 1;
+            if (target > maxPage) return;
             composingExpandPage = target;
-            refreshComposingExpandPanel();
+            refreshComposingExpandPanel(true);
         } else {
-            // 普通候选展开模式：真正分页
+            // 普通候选展开模式：追加下一页
             int total = candidates.size();
             int perPage = EXPAND_LOAD;
             int maxPage = total == 0 ? 0 : (total - 1) / perPage;
-            int target = expandPage + delta;
-            if (target < 0 || target > maxPage) return;
+            int target = expandPage + 1;
+            if (target > maxPage) return;
             expandPage = target;
-            refreshExpandPanel();
+            refreshExpandPanel(true);
         }
     }
 
@@ -2051,11 +1964,27 @@ public class PinyinIME extends InputMethodService {
     }
 
     private void refreshExpandPanel() {
+        refreshExpandPanel(false);
+    }
+
+    /**
+     * [候选完整显示-2026-08-09] 按文字长度自适应字号
+     * 短词保持原字号，长词逐级缩小，确保完整显示而不被省略号截断
+     */
+    private float fitTextSize(String text, float base) {
+        int len = text == null ? 0 : text.length();
+        if (len <= 2) return base;       // 单字/双字保持原字号
+        if (len <= 4) return base - 3;   // 三四字略缩
+        if (len <= 6) return base - 6;  // 五六字再缩
+        return base - 8;                // 超长词最小字号，配合两行折行可完整显示
+    }
+
+    private void refreshExpandPanel(boolean append) {
         if (expandPanel == null) return;
         View listView = expandPanel.findViewWithTag("expand_list");
         if (!(listView instanceof LinearLayout)) return;
         LinearLayout list = (LinearLayout) listView;
-        list.removeAllViews();
+        if (!append) list.removeAllViews();
 
         int total = candidates.size();
         int perPage = EXPAND_LOAD;
@@ -2065,7 +1994,8 @@ public class PinyinIME extends InputMethodService {
 
         int start = expandPage * perPage;
         int end = Math.min(start + perPage, total);
-        int cols = 4;
+        // [候选完整显示-2026-08-09] 展开网格 4列→3列 + 两行折行 + 字号自适应，长词不再被省略号截断
+        int cols = 3;
 
         for (int i = start; i < end; i += cols) {
             LinearLayout row = new LinearLayout(this);
@@ -2075,12 +2005,13 @@ public class PinyinIME extends InputMethodService {
                 PinyinEngine.Candidate c = candidates.get(idx);
                 TextView tv = new TextView(this);
                 tv.setText(c.text);
-                tv.setTextSize(20);
+                tv.setTextSize(fitTextSize(c.text, 23));
                 tv.setTextColor(COLOR_TEXT_BRIGHT);
                 tv.setBackgroundColor(COLOR_CANDIDATE_BG);
                 tv.setPadding(dp(4), dp(8), dp(4), dp(8));
                 tv.setGravity(Gravity.CENTER);
-                tv.setSingleLine(true);
+                // [候选完整显示-2026-08-09] 允许两行折行，仅当超长时才省略号兜底
+                tv.setMaxLines(2);
                 tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
                 final String text = c.text;
@@ -2099,21 +2030,32 @@ public class PinyinIME extends InputMethodService {
 
         updateExpandStatus(end, total, EXPAND_LOAD, expandPage + 1);
 
+        // [追加模式-2026-08-09] 追加时滚动到底部，让用户看到新内容；首次打开回到顶部
         ScrollView sv = (ScrollView) expandPanel.findViewWithTag("expand_scroll");
-        if (sv != null) sv.scrollTo(0, 0);
+        if (sv != null) {
+            if (append) {
+                sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
+            } else {
+                sv.scrollTo(0, 0);
+            }
+        }
     }
 
     private void refreshComposingExpandPanel() {
+        refreshComposingExpandPanel(false);
+    }
+
+    private void refreshComposingExpandPanel(boolean append) {
         if (expandPanel == null) return;
         View listView = expandPanel.findViewWithTag("expand_list");
         if (!(listView instanceof LinearLayout)) return;
         LinearLayout list = (LinearLayout) listView;
-        list.removeAllViews();
+        if (!append) list.removeAllViews();
 
         int cols = 4;
 
-        if (composingPinyinOptions != null && composingPinyins.size() < composingPinyinOptions.size()) {
-            List<String> options = composingPinyinOptions.get(composingPinyins.size());
+        if (inPinyinSelectionPhase()) {
+            List<String> options = PinyinEngine.getNextPinyinOptions(composingDigitStr, composingCoveredLen());
             int total = options.size();
             int perPage = COMPOSING_EXPAND_LOAD;
             int totalPages = total == 0 ? 0 : (total - 1) / perPage;
@@ -2129,7 +2071,8 @@ public class PinyinIME extends InputMethodService {
                     final String syl = options.get(idx);
                     TextView tv = new TextView(this);
                     tv.setText(syl);
-                    tv.setTextSize(20);
+                    // [字号统一23-2026-08-09] 组词翻页拼音字号统一23
+                    tv.setTextSize(23);
                     tv.setTextColor(COLOR_TEXT_BRIGHT);
                     tv.setBackgroundColor(COLOR_CANDIDATE_BG);
                     tv.setPadding(dp(4), dp(8), dp(4), dp(8));
@@ -2137,15 +2080,15 @@ public class PinyinIME extends InputMethodService {
                     tv.setSingleLine(true);
                     tv.setOnClickListener(v -> {
                         composingPinyins.add(syl);
-                        if (composingPinyins.size() >= composingPinyinOptions.size()) {
+                        composingIndex = 0;
+                        if (inPinyinSelectionPhase()) {
+                            composingExpandPage = 0;
+                            refreshComposingExpandPanel();
+                        } else {
                             composingExpandMode = false;
                             expandPanel.setVisibility(View.GONE);
                             currentKeyboard.setVisibility(View.VISIBLE);
-                            composingIndex = 0;
                             showComposingPhase();
-                        } else {
-                            composingExpandPage = 0;
-                            refreshComposingExpandPanel();
                         }
                     });
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -2157,18 +2100,18 @@ public class PinyinIME extends InputMethodService {
             }
 
             updateExpandStatus(end, total, COMPOSING_EXPAND_LOAD, composingExpandPage + 1);
-            resetExpandScroll();
+            scrollExpandAfterAppend(append);
             return;
         }
 
         if (composingPinyins != null && !composingPinyins.isEmpty() && composingIndex < composingPinyins.size()) {
             String curPinyin = composingPinyins.get(composingIndex);
-            int total = PinyinEngine.getCharCountByPinyin(curPinyin);
+            int total = PinyinEngine.getCharCountByPinyinFuzzy(curPinyin);
             int perPage = COMPOSING_EXPAND_LOAD;
             int totalPages = total == 0 ? 0 : (total - 1) / perPage;
             if (composingExpandPage > totalPages) composingExpandPage = totalPages;
             int startIdx = composingExpandPage * perPage;
-            List<DictDBHelper.CharEntry> chars = PinyinEngine.getCharsByPinyin(curPinyin, composingExpandPage, perPage);
+            List<DictDBHelper.CharEntry> chars = PinyinEngine.getCharsByPinyinFuzzy(curPinyin, composingExpandPage, perPage);
             int endIdx = Math.min(startIdx + perPage, total);
 
             for (int i = 0; i < chars.size(); i += cols) {
@@ -2178,7 +2121,8 @@ public class PinyinIME extends InputMethodService {
                     final char ch = chars.get(i + j).character;
                     TextView tv = new TextView(this);
                     tv.setText(String.valueOf(ch));
-                    tv.setTextSize(20);
+                    // [字号统一23-2026-08-09] 组词翻页选字字号统一23
+                    tv.setTextSize(23);
                     tv.setTextColor(COLOR_TEXT_BRIGHT);
                     tv.setBackgroundColor(COLOR_CANDIDATE_BG);
                     tv.setPadding(dp(4), dp(8), dp(4), dp(8));
@@ -2214,12 +2158,97 @@ public class PinyinIME extends InputMethodService {
             }
 
             updateExpandStatus(endIdx, total, COMPOSING_EXPAND_LOAD, composingExpandPage + 1);
-            resetExpandScroll();
+            scrollExpandAfterAppend(append);
         }
+    }
+
+    // [追加模式-2026-08-09] 追加时滚动到底部，首次打开回到顶部
+    private void scrollExpandAfterAppend(boolean append) {
+        ScrollView sv = expandPanel != null ? (ScrollView) expandPanel.findViewWithTag("expand_scroll") : null;
+        if (sv != null) {
+            if (append) {
+                sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
+            } else {
+                sv.scrollTo(0, 0);
+            }
+        }
+    }
+
+    // ====== [修复-2026-12-22 11:55:00] 九宫左列双态：拼音组合滚动翻页 ======
+
+    /** 意图：符号列 / 组合列互斥切换；有拼音且组合非空显示组合，其余显示符号 */
+    private void updateLeftColumnCombos() {
+        if (punctColumn == null || comboColumn == null) return;
+        // [修复-2026-12-22 12:37:37] 意图：按用户确认恢复互斥切换——
+        // 有输入且组合非空 → 显示组合列、隐藏符号列；无输入/组词中/非九宫/组合为空 → 显示符号列。
+        boolean showCombo = currentMode == MODE_PINYIN && !isComposing && pinyinDigits.length() > 0;
+        if (showCombo) {
+            currentCombos = PinyinEngine.getRankedPinyinCombos(pinyinDigits.toString(), COMBO_MAX);
+            if (currentCombos.isEmpty()) showCombo = false;
+        }
+        punctColumn.setVisibility(showCombo ? View.GONE : View.VISIBLE);
+        comboColumn.setVisibility(showCombo ? View.VISIBLE : View.GONE);
+        if (!showCombo) return;
+        renderComboList();
+    }
+
+    /** 意图：全量渲染组合条目（不限制5条），点击后按该组合重排候选 */
+    private void renderComboList() {
+        if (comboList == null) return;
+        comboList.removeAllViews();
+        for (int i = 0; i < currentCombos.size(); i++) {
+            final List<String> combo = currentCombos.get(i);
+            TextView tv = new TextView(this);
+            tv.setText(String.join("'", combo));
+            tv.setTextSize(13);
+            tv.setTextColor(COLOR_TEXT_BRIGHT);
+            tv.setBackgroundColor(COLOR_KEY_BG);
+            tv.setGravity(Gravity.CENTER);
+            tv.setPadding(dp(2), dp(2), dp(2), dp(2));
+            tv.setOnClickListener(v -> onComboSelected(combo));
+            comboList.addView(tv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(COMBO_ITEM_HEIGHT_DP)));
+        }
+        comboPage = 0;
+        comboScroll.scrollTo(0, 0);
+        updateComboPageInfo();
+    }
+
+    /** 意图：显示当前页/总页数，页码从1开始 */
+    private void updateComboPageInfo() {
+        if (comboPageInfo == null) return;
+        int pages = Math.max(1, (currentCombos.size() + COMBO_PAGE_SIZE - 1) / COMBO_PAGE_SIZE);
+        if (comboPage >= pages) comboPage = pages - 1;
+        if (comboPage < 0) comboPage = 0;
+        comboPageInfo.setText((comboPage + 1) + "/" + pages);
+    }
+
+    /** 意图：按页滚动，前后双向翻页，不重新查询数据 */
+    private void scrollComboPage(int delta) {
+        if (comboScroll == null) return;
+        int pages = Math.max(1, (currentCombos.size() + COMBO_PAGE_SIZE - 1) / COMBO_PAGE_SIZE);
+        comboPage = Math.max(0, Math.min(comboPage + delta, pages - 1));
+        comboScroll.smoothScrollTo(0, comboPage * COMBO_PAGE_SIZE * dp(COMBO_ITEM_HEIGHT_DP));
+        updateComboPageInfo();
+    }
+
+    /** 意图：点组合后回显该拼音，并把读音匹配的词提到候选最前 */
+    private void onComboSelected(List<String> combo) {
+        if (combo == null || combo.isEmpty()) return;
+        pinyinText.setText(String.join("'", combo));
+        candidates = PinyinEngine.getCandidatesForCombo(pinyinDigits.toString(), combo);
+        candidatePage = 0;
+        showCandidatePage();
     }
 
     // ====== 候选区更新 ======
     private void updateCandidates() {
+        // [修复-2026-12-22 11:55:00] 意图：候选/编码变化时统一驱动左列双态显隐
+        updateLeftColumnCombos();
+        // [修复-2026-12-22 12:49:26] 意图：拼音九宫撤消键文案——有未上屏编码时显示「重置」，无输入时显示「撤消」
+        if (pinyinUndoBtn != null) {
+            pinyinUndoBtn.setLabel(currentMode == MODE_PINYIN && pinyinDigits.length() > 0 ? "重置" : "撤消", null);
+        }
         if (isComposing) {
             showComposingPhase();
             return;
@@ -2249,8 +2278,28 @@ public class PinyinIME extends InputMethodService {
         showCandidatePage();
     }
 
-    private void showCandidatePage() {
+    /** [性能优化-2026-11-18] 回收候选栏所有 TextView 到复用池（不清监听/文本，取用时统一重置） */
+    private void recycleCandidateViews() {
+        for (int i = 0; i < candidateList.getChildCount(); i++) {
+            View child = candidateList.getChildAt(i);
+            if (child instanceof TextView) candidateViewPool.add((TextView) child);
+        }
         candidateList.removeAllViews();
+    }
+
+    /** [性能优化-2026-11-18] 从池取一个 TextView，池空才新建 */
+    private TextView obtainCandidateView() {
+        if (candidateViewPool.isEmpty()) return new TextView(this);
+        TextView tv = candidateViewPool.remove(candidateViewPool.size() - 1);
+        // 重置上一次的状态，避免串味
+        tv.setOnClickListener(null);
+        tv.setEllipsize(null);
+        tv.setMaxLines(Integer.MAX_VALUE);
+        return tv;
+    }
+
+    private void showCandidatePage() {
+        recycleCandidateViews();
         int total = candidates.size();
         int totalPages = total == 0 ? 0 : (total - 1) / PAGE_SIZE;
         if (candidatePage > totalPages) candidatePage = totalPages;
@@ -2260,10 +2309,11 @@ public class PinyinIME extends InputMethodService {
         int end = Math.min(start + PAGE_SIZE, total);
 
         if (totalPages > 0) {
-            TextView pageInfo = new TextView(this);
+            TextView pageInfo = obtainCandidateView();
             pageInfo.setText((candidatePage + 1) + "/" + (totalPages + 1));
             pageInfo.setTextSize(11);
             pageInfo.setTextColor(COLOR_TEXT_DIM);
+            pageInfo.setBackgroundColor(0);
             pageInfo.setPadding(dp(4), dp(6), dp(6), dp(6));
             pageInfo.setGravity(Gravity.CENTER);
             candidateList.addView(pageInfo);
@@ -2271,14 +2321,18 @@ public class PinyinIME extends InputMethodService {
 
         for (int i = start; i < end; i++) {
             PinyinEngine.Candidate c = candidates.get(i);
-            TextView tv = new TextView(this);
+            TextView tv = obtainCandidateView();
             String label = c.text;
             tv.setText(label);
-            tv.setTextSize(20);
+            // [候选完整显示-2026-08-09] 字号按词长自适应，长词缩小以完整显示
+            tv.setTextSize(fitTextSize(label, 23));
             tv.setTextColor(COLOR_TEXT_BRIGHT);
             tv.setBackgroundColor(COLOR_CANDIDATE_BG);
             tv.setPadding(dp(8), dp(6), dp(8), dp(6));
             tv.setGravity(Gravity.CENTER);
+            // [候选显示不全-2026-08-09] 长词折行显示，避免横向溢出截断
+            tv.setMaxLines(2);
+            tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
             final String text = c.text;
             tv.setOnClickListener(v -> {
@@ -2294,7 +2348,7 @@ public class PinyinIME extends InputMethodService {
 
         // 组词入口
         if (pinyinDigits.length() > 2 && !hasKnownPhrase()) {
-            TextView composeBtn = new TextView(this);
+            TextView composeBtn = obtainCandidateView();
             composeBtn.setText("+组词");
             composeBtn.setTextSize(14);
             composeBtn.setTextColor(COLOR_ACCENT);
@@ -2326,7 +2380,6 @@ public class PinyinIME extends InputMethodService {
         candidatePage = 0;
         isComposing = false;
         composingDigitStr = null;
-        composingPinyinOptions = null;
         composingPinyins = null;
         composingChars = null;
         composingIndex = 0;
@@ -2363,12 +2416,30 @@ public class PinyinIME extends InputMethodService {
         }
     }
 
+    // 2026-08-09: 已选音节覆盖的数字长度总和
+    private int composingCoveredLen() {
+        int len = 0;
+        if (composingPinyins != null) {
+            for (String syl : composingPinyins) {
+                len += PinyinEngine.pinyinDigitLength(syl);
+            }
+        }
+        return len;
+    }
+
+    // 2026-08-09: 是否仍处于拼音选择阶段（已选音节尚未覆盖全部数字）
+    private boolean inPinyinSelectionPhase() {
+        return isComposing
+            && composingDigitStr != null
+            && !composingDigitStr.isEmpty()
+            && composingPinyins != null
+            && composingCoveredLen() < composingDigitStr.length();
+    }
+
     private void startComposing() {
         composingDigitStr = pinyinDigits.toString();
-        List<List<String>> options = PinyinEngine.getBestSegmentedPinyins(composingDigitStr);
-        if (options == null || options.isEmpty()) return;
+        if (composingDigitStr.isEmpty()) return;
         isComposing = true;
-        composingPinyinOptions = options;
         composingPinyins = new ArrayList<>();
         composingChars = new StringBuilder();
         composingIndex = 0;
@@ -2378,7 +2449,7 @@ public class PinyinIME extends InputMethodService {
     }
 
     private void showComposingPhase() {
-        if (composingPinyinOptions != null && composingPinyins.size() < composingPinyinOptions.size()) {
+        if (inPinyinSelectionPhase()) {
             showPinyinSelectionPhase();
             return;
         }
@@ -2392,54 +2463,50 @@ public class PinyinIME extends InputMethodService {
     }
 
     private void showPinyinSelectionPhase() {
-        List<String> options = composingPinyinOptions.get(composingIndex);
-        int totalPositions = composingPinyinOptions.size();
+        int covered = composingCoveredLen();
+        List<String> options = PinyinEngine.getNextPinyinOptions(composingDigitStr, covered);
+        if (options.isEmpty()) {
+            candidateList.removeAllViews();
+            pinyinText.setText("");
+            return;
+        }
 
         StringBuilder progress = new StringBuilder("拼音");
         for (int i = 0; i < composingPinyins.size(); i++) {
             progress.append(" ").append(composingPinyins.get(i));
         }
-        progress.append(" ▸ 位置").append(composingIndex + 1).append("/").append(totalPositions);
+        progress.append(" ▸ 待选").append(composingDigitStr.length() - covered).append("位");
         pinyinText.setText(progress.toString());
 
         candidateList.removeAllViews();
-        int showCount = Math.min(options.size(), 8);
+        // [拼音组合候选60-2026-08-24] 拼音选择候选栏每页直接展示60条
+        int showCount = Math.min(options.size(), PINYIN_SELECT_PAGE_SIZE);
         for (int i = 0; i < showCount; i++) {
             final String syl = options.get(i);
             TextView tv = new TextView(this);
-            tv.setText((i + 1) + " " + syl);
-            tv.setTextSize(20);
+            tv.setText(syl);
+            // [字号统一23-2026-08-09] 查找拼音选择字号统一23
+            tv.setTextSize(23);
             tv.setTextColor(COLOR_TEXT_BRIGHT);
             tv.setBackgroundColor(COLOR_CANDIDATE_BG);
             tv.setPadding(dp(8), dp(6), dp(8), dp(6));
             tv.setGravity(Gravity.CENTER);
+            // [候选显示不全-2026-08-09] 长文本折行显示
+            tv.setMaxLines(2);
+            tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
             tv.setOnClickListener(v -> selectPinyinSyllable(syl));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, dp(4), 0);
             candidateList.addView(tv, lp);
         }
-        if (options.size() > 8) {
-            TextView expandBtn = new TextView(this);
-            expandBtn.setText("\u25BC");
-            expandBtn.setTextSize(14);
-            expandBtn.setTextColor(COLOR_ACCENT);
-            expandBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
-            expandBtn.setGravity(Gravity.CENTER);
-            expandBtn.setOnClickListener(v -> toggleExpand());
-            candidateList.addView(expandBtn);
-        }
+        // [下箭头去重-2026-08-17] 候选栏右侧已有固定翻页按钮，此处不再追加第二个下箭头
     }
 
     private void selectPinyinSyllable(String syllable) {
         composingPinyins.add(syllable);
-        composingIndex++;
-        if (composingIndex >= composingPinyinOptions.size()) {
-            composingIndex = 0;
-            showComposingPhase();
-        } else {
-            showComposingPhase();
-        }
+        composingIndex = 0;
+        showComposingPhase();
     }
 
     private void showCharSelectionPhase() {
@@ -2455,8 +2522,8 @@ public class PinyinIME extends InputMethodService {
 
         candidateList.removeAllViews();
         int pageSize = COMPOSING_PAGE_SIZE;
-        List<DictDBHelper.CharEntry> chars = PinyinEngine.getCharsByPinyin(curPinyin, composingCharPage, pageSize);
-        int total = PinyinEngine.getCharCountByPinyin(curPinyin);
+        List<DictDBHelper.CharEntry> chars = PinyinEngine.getCharsByPinyinFuzzy(curPinyin, composingCharPage, pageSize);
+        int total = PinyinEngine.getCharCountByPinyinFuzzy(curPinyin);
         int totalPages = total == 0 ? 0 : (total - 1) / pageSize;
 
         if (totalPages > 0) {
@@ -2467,7 +2534,8 @@ public class PinyinIME extends InputMethodService {
             final char ch = chars.get(i).character;
             TextView tv = new TextView(this);
             tv.setText(String.valueOf(ch));
-            tv.setTextSize(20);
+            // [字号统一23-2026-08-09] 查找选字字号统一23
+            tv.setTextSize(23);
             tv.setTextColor(COLOR_TEXT_BRIGHT);
             tv.setBackgroundColor(COLOR_CANDIDATE_BG);
             tv.setPadding(dp(8), dp(6), dp(8), dp(6));
@@ -2479,17 +2547,7 @@ public class PinyinIME extends InputMethodService {
             candidateList.addView(tv, lp);
         }
 
-        // 超过一页时添加展开按钮，进入展开面板可翻页查看全部
-        if (total > pageSize) {
-            TextView expandBtn = new TextView(this);
-            expandBtn.setText("\u25BC");
-            expandBtn.setTextSize(14);
-            expandBtn.setTextColor(COLOR_ACCENT);
-            expandBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
-            expandBtn.setGravity(Gravity.CENTER);
-            expandBtn.setOnClickListener(v -> toggleExpand());
-            candidateList.addView(expandBtn);
-        }
+        // 超过一页时展开按钮已由候选栏右侧固定翻页按钮承担，不再动态追加
     }
 
     private void selectComposingChar(String ch) {
@@ -2500,7 +2558,9 @@ public class PinyinIME extends InputMethodService {
         if (composingIndex >= composingPinyins.size()) {
             String finalText = composingChars.toString();
             commitText(finalText);
-            PinyinEngine.addLearnedPhrase(composingDigitStr, finalText);
+            // [性能优化-2026-11-18] 组词入库写库移到后台线程
+            final String cd = composingDigitStr;
+            runOnLearnThread(() -> PinyinEngine.addLearnedPhrase(cd, finalText));
             isComposing = false;
             pinyinDigits.setLength(0);
             candidates.clear();
@@ -2523,12 +2583,12 @@ public class PinyinIME extends InputMethodService {
 
     private void nextCandidatePage() {
         if (isComposing) {
-            if (composingPinyinOptions != null && composingPinyins.size() < composingPinyinOptions.size()) {
+            if (inPinyinSelectionPhase()) {
                 return;
             }
             if (composingPinyins != null && !composingPinyins.isEmpty()) {
                 String curPinyin = composingPinyins.get(composingIndex);
-                int total = PinyinEngine.getCharCountByPinyin(curPinyin);
+                int total = PinyinEngine.getCharCountByPinyinFuzzy(curPinyin);
                 int totalPages = total == 0 ? 0 : (total - 1) / COMPOSING_PAGE_SIZE;
                 if (composingCharPage < totalPages) {
                     composingCharPage++;
@@ -2546,7 +2606,7 @@ public class PinyinIME extends InputMethodService {
 
     private void prevCandidatePage() {
         if (isComposing) {
-            if (composingPinyinOptions != null && composingPinyins.size() < composingPinyinOptions.size()) {
+            if (inPinyinSelectionPhase()) {
                 return;
             }
             if (composingPinyins != null && !composingPinyins.isEmpty()) {
@@ -2591,158 +2651,241 @@ public class PinyinIME extends InputMethodService {
     }
 
     // 2026-07-28 T016+T018: 确认弹窗+每条目独立操作按钮
+    // 2026-08-09: 首屏加载（清空后渲染第1页5条）
+    // [性能优化-2026-08-09] DB 查询移至后台线程，避免滚动卡顿
     private void refreshClipboardList() {
-        View listView = keyboardContainer.findViewWithTag("clip_list");
+        clipPage = 0;
+        final View listView = keyboardContainer.findViewWithTag("clip_list");
         if (!(listView instanceof LinearLayout)) return;
-        LinearLayout list = (LinearLayout) listView;
+        final LinearLayout list = (LinearLayout) listView;
         list.removeAllViews();
 
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        float density = getResources().getDisplayMetrics().density;
+        final int screenW = getResources().getDisplayMetrics().widthPixels;
+        final float density = getResources().getDisplayMetrics().density;
 
-        List<ClipDBHelper.ClipEntry> items = clipDb.getAllClips();
-        if (items.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("剪切板为空");
-            empty.setTextColor(COLOR_TEXT_DIM);
-            empty.setPadding(dp(16), dp(16), dp(16), dp(16));
-            list.addView(empty);
-        } else {
-            for (final ClipDBHelper.ClipEntry item : items) {
-                HorizontalScrollView rowWrapper = new HorizontalScrollView(this);
-                rowWrapper.setHorizontalScrollBarEnabled(false);
-                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rowLp.setMargins(0, 0, 0, dp(2));
-
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setMinimumWidth(screenW);
-
-                TextView tv = new TextView(this);
-                tv.setText(item.text);
-                tv.setTextSize(14);
-                tv.setTextColor(COLOR_TEXT);
-                tv.setPadding(dp(12), dp(10), dp(12), dp(10));
-                tv.setMaxLines(5);
-                tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                tv.setBackground(new DashedBorderDrawable(COLOR_DIVIDER, density));
-                tv.setOnClickListener(v -> commitText(item.text));
-                row.addView(tv, new LinearLayout.LayoutParams(
-                    screenW - dp(8), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                View spacer1 = new View(this);
-                spacer1.setLayoutParams(new LinearLayout.LayoutParams(dp(16), ViewGroup.LayoutParams.MATCH_PARENT));
-                row.addView(spacer1);
-
-
-                TextView favBtn = makeActionBtn(this, "收藏", COLOR_ACCENT);
-                favBtn.setOnClickListener(v -> {
-                    clipDb.addFavorite(item.text);
-                    clipDb.deleteClip(item.id);
-                    refreshClipboardList();
-                });
-                row.addView(favBtn);
-
-                View spacer2 = new View(this);
-                spacer2.setLayoutParams(new LinearLayout.LayoutParams(dp(12), ViewGroup.LayoutParams.MATCH_PARENT));
-                row.addView(spacer2);
-
-                TextView delBtn = makeActionBtn(this, "删除", 0xFFE53E3E);
-                delBtn.setOnClickListener(v -> {
-                    // 2026-08-05 02:40: 删除确认改用候选栏提示+确认，避免 IME 中 Dialog 无 token 闪退
-                    showCandidateConfirm("确认删除此剪切记录？", () -> {
-                        clipDb.deleteClip(item.id);
-                        refreshClipboardList();
-                    });
-                });
-                row.addView(delBtn);
-
-                View tailSpacer = new View(this);
-                tailSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(100), ViewGroup.LayoutParams.MATCH_PARENT));
-                row.addView(tailSpacer);
-
-                rowWrapper.addView(row, new HorizontalScrollView.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                list.addView(rowWrapper, rowLp);
-            }
-        }
+        new Thread(() -> {
+            final List<ClipDBHelper.ClipEntry> items = clipDb.getClipsPaged(0, LIST_PAGE_SIZE);
+            mainHandler.post(() -> {
+                if (items.isEmpty()) {
+                    TextView empty = new TextView(this);
+                    empty.setText("剪切板为空");
+                    empty.setTextColor(COLOR_TEXT_DIM);
+                    empty.setPadding(dp(16), dp(16), dp(16), dp(16));
+                    list.addView(empty);
+                } else {
+                    for (ClipDBHelper.ClipEntry item : items) {
+                        addClipRow(list, item, screenW, density);
+                    }
+                }
+            });
+        }).start();
     }
 
+    // 2026-08-09: 滚动到底追加下一页
+    // [性能优化-2026-08-09] DB 查询移至后台线程，避免滚动卡顿
+    private void appendClipboardPage() {
+        if (clipLoading) return;
+        clipLoading = true;
+        final int page = clipPage;
+        final int screenW = getResources().getDisplayMetrics().widthPixels;
+        final float density = getResources().getDisplayMetrics().density;
+
+        new Thread(() -> {
+            final List<ClipDBHelper.ClipEntry> items = clipDb.getClipsPaged(page, LIST_PAGE_SIZE);
+            mainHandler.post(() -> {
+                try {
+                    if (items.isEmpty()) {
+                        clipPage--;
+                        return;
+                    }
+                    View listView = keyboardContainer.findViewWithTag("clip_list");
+                    if (listView instanceof LinearLayout) {
+                        LinearLayout list = (LinearLayout) listView;
+                        for (ClipDBHelper.ClipEntry item : items) {
+                            addClipRow(list, item, screenW, density);
+                        }
+                    }
+                } finally {
+                    clipLoading = false;
+                }
+            });
+        }).start();
+    }
+
+    private void addClipRow(LinearLayout list, final ClipDBHelper.ClipEntry item, int screenW, float density) {
+        HorizontalScrollView rowWrapper = new HorizontalScrollView(this);
+        rowWrapper.setHorizontalScrollBarEnabled(false);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, 0, 0, dp(2));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setMinimumWidth(screenW);
+
+        TextView tv = new TextView(this);
+        tv.setText(item.text);
+        tv.setTextSize(14);
+        tv.setTextColor(COLOR_TEXT);
+        tv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        tv.setMaxLines(5);
+        tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tv.setBackground(new DashedBorderDrawable(COLOR_DIVIDER, density));
+        tv.setOnClickListener(v -> commitText(item.text));
+        row.addView(tv, new LinearLayout.LayoutParams(
+            screenW - dp(8), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View spacer1 = new View(this);
+        spacer1.setLayoutParams(new LinearLayout.LayoutParams(dp(16), ViewGroup.LayoutParams.MATCH_PARENT));
+        row.addView(spacer1);
+
+        TextView favBtn = makeActionBtn(this, "收藏", COLOR_ACCENT);
+        favBtn.setOnClickListener(v -> {
+            clipDb.addFavorite(item.text);
+            clipDb.deleteClip(item.id);
+            refreshClipboardList();
+        });
+        row.addView(favBtn);
+
+        View spacer2 = new View(this);
+        spacer2.setLayoutParams(new LinearLayout.LayoutParams(dp(12), ViewGroup.LayoutParams.MATCH_PARENT));
+        row.addView(spacer2);
+
+        TextView delBtn = makeActionBtn(this, "删除", 0xFFE53E3E);
+        delBtn.setOnClickListener(v -> {
+            // 2026-08-05 02:40: 删除确认改用候选栏提示+确认，避免 IME 中 Dialog 无 token 闪退
+            showCandidateConfirm("确认删除此剪切记录？", () -> {
+                clipDb.deleteClip(item.id);
+                refreshClipboardList();
+            });
+        });
+        row.addView(delBtn);
+
+        View tailSpacer = new View(this);
+        tailSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(100), ViewGroup.LayoutParams.MATCH_PARENT));
+        row.addView(tailSpacer);
+
+        rowWrapper.addView(row, new HorizontalScrollView.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        list.addView(rowWrapper, rowLp);
+    }
+
+    // 2026-08-09: 首屏加载（清空后渲染第1页5条）
+    // [性能优化-2026-08-09] DB 查询移至后台线程，避免滚动卡顿
     private void refreshFavoritesList() {
-        View listView = keyboardContainer.findViewWithTag("fav_list");
+        favPage = 0;
+        final View listView = keyboardContainer.findViewWithTag("fav_list");
         if (!(listView instanceof LinearLayout)) return;
-        LinearLayout list = (LinearLayout) listView;
+        final LinearLayout list = (LinearLayout) listView;
         list.removeAllViews();
 
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        float density = getResources().getDisplayMetrics().density;
+        final int screenW = getResources().getDisplayMetrics().widthPixels;
+        final float density = getResources().getDisplayMetrics().density;
 
-        List<ClipDBHelper.FavEntry> items = clipDb.getAllFavorites();
-        if (items.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("收藏夹为空");
-            empty.setTextColor(COLOR_TEXT_DIM);
-            empty.setPadding(dp(16), dp(16), dp(16), dp(16));
-            list.addView(empty);
-        } else {
-            for (final ClipDBHelper.FavEntry item : items) {
-                HorizontalScrollView rowWrapper = new HorizontalScrollView(this);
-                rowWrapper.setHorizontalScrollBarEnabled(false);
-                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rowLp.setMargins(0, 0, 0, dp(2));
+        new Thread(() -> {
+            final List<ClipDBHelper.FavEntry> items = clipDb.getFavoritesPaged(0, LIST_PAGE_SIZE);
+            mainHandler.post(() -> {
+                if (items.isEmpty()) {
+                    TextView empty = new TextView(this);
+                    empty.setText("收藏夹为空");
+                    empty.setTextColor(COLOR_TEXT_DIM);
+                    empty.setPadding(dp(16), dp(16), dp(16), dp(16));
+                    list.addView(empty);
+                } else {
+                    for (ClipDBHelper.FavEntry item : items) {
+                        addFavRow(list, item, screenW, density);
+                    }
+                }
+            });
+        }).start();
+    }
 
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setMinimumWidth(screenW);
+    // 2026-08-09: 滚动到底追加下一页
+    // [性能优化-2026-08-09] DB 查询移至后台线程，避免滚动卡顿
+    private void appendFavoritesPage() {
+        if (favLoading) return;
+        favLoading = true;
+        final int page = favPage;
+        final int screenW = getResources().getDisplayMetrics().widthPixels;
+        final float density = getResources().getDisplayMetrics().density;
 
-                TextView tv = new TextView(this);
-                tv.setText(item.text);
-                tv.setTextSize(14);
-                tv.setTextColor(COLOR_TEXT);
-                tv.setPadding(dp(12), dp(10), dp(12), dp(10));
-                tv.setMaxLines(5);
-                tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                tv.setBackground(new DashedBorderDrawable(COLOR_DIVIDER, density));
-                tv.setOnClickListener(v -> commitText(item.text));
-                row.addView(tv, new LinearLayout.LayoutParams(
-                    screenW - dp(8), ViewGroup.LayoutParams.WRAP_CONTENT));
+        new Thread(() -> {
+            final List<ClipDBHelper.FavEntry> items = clipDb.getFavoritesPaged(page, LIST_PAGE_SIZE);
+            mainHandler.post(() -> {
+                try {
+                    if (items.isEmpty()) {
+                        favPage--;
+                        return;
+                    }
+                    View listView = keyboardContainer.findViewWithTag("fav_list");
+                    if (listView instanceof LinearLayout) {
+                        LinearLayout list = (LinearLayout) listView;
+                        for (ClipDBHelper.FavEntry item : items) {
+                            addFavRow(list, item, screenW, density);
+                        }
+                    }
+                } finally {
+                    favLoading = false;
+                }
+            });
+        }).start();
+    }
 
-                View spacer1 = new View(this);
-                spacer1.setLayoutParams(new LinearLayout.LayoutParams(dp(16), ViewGroup.LayoutParams.MATCH_PARENT));
-                row.addView(spacer1);
+    private void addFavRow(LinearLayout list, final ClipDBHelper.FavEntry item, int screenW, float density) {
+        HorizontalScrollView rowWrapper = new HorizontalScrollView(this);
+        rowWrapper.setHorizontalScrollBarEnabled(false);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, 0, 0, dp(2));
 
-                TextView pinBtn = makeActionBtn(this, item.pinned ? "取消置顶" : "置顶", COLOR_ACCENT);
-                pinBtn.setOnClickListener(v -> {
-                    clipDb.togglePinFavorite(item.id);
-                    refreshFavoritesList();
-                });
-                row.addView(pinBtn);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setMinimumWidth(screenW);
 
-                View spacer2 = new View(this);
-                spacer2.setLayoutParams(new LinearLayout.LayoutParams(dp(12), ViewGroup.LayoutParams.MATCH_PARENT));
-                row.addView(spacer2);
+        TextView tv = new TextView(this);
+        tv.setText(item.text);
+        tv.setTextSize(14);
+        tv.setTextColor(COLOR_TEXT);
+        tv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        tv.setMaxLines(5);
+        tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tv.setBackground(new DashedBorderDrawable(COLOR_DIVIDER, density));
+        tv.setOnClickListener(v -> commitText(item.text));
+        row.addView(tv, new LinearLayout.LayoutParams(
+            screenW - dp(8), ViewGroup.LayoutParams.WRAP_CONTENT));
 
-                TextView delBtn = makeActionBtn(this, "删除", 0xFFE53E3E);
-                delBtn.setOnClickListener(v -> {
-                    // 2026-08-05 02:40: 删除确认改用候选栏提示+确认，避免 IME 中 Dialog 无 token 闪退
-                    showCandidateConfirm("确认删除此收藏？", () -> {
-                        clipDb.deleteFavorite(item.id);
-                        refreshFavoritesList();
-                    });
-                });
-                row.addView(delBtn);
+        View spacer1 = new View(this);
+        spacer1.setLayoutParams(new LinearLayout.LayoutParams(dp(16), ViewGroup.LayoutParams.MATCH_PARENT));
+        row.addView(spacer1);
 
-                View tailSpacer = new View(this);
-                tailSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(100), ViewGroup.LayoutParams.MATCH_PARENT));
-                row.addView(tailSpacer);
+        TextView pinBtn = makeActionBtn(this, item.pinned ? "取消置顶" : "置顶", COLOR_ACCENT);
+        pinBtn.setOnClickListener(v -> {
+            clipDb.togglePinFavorite(item.id);
+            refreshFavoritesList();
+        });
+        row.addView(pinBtn);
 
-                rowWrapper.addView(row, new HorizontalScrollView.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                list.addView(rowWrapper, rowLp);
-            }
-        }
+        View spacer2 = new View(this);
+        spacer2.setLayoutParams(new LinearLayout.LayoutParams(dp(12), ViewGroup.LayoutParams.MATCH_PARENT));
+        row.addView(spacer2);
+
+        TextView delBtn = makeActionBtn(this, "删除", 0xFFE53E3E);
+        delBtn.setOnClickListener(v -> {
+            // 2026-08-05 02:40: 删除确认改用候选栏提示+确认，避免 IME 中 Dialog 无 token 闪退
+            showCandidateConfirm("确认删除此收藏？", () -> {
+                clipDb.deleteFavorite(item.id);
+                refreshFavoritesList();
+            });
+        });
+        row.addView(delBtn);
+
+        View tailSpacer = new View(this);
+        tailSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(100), ViewGroup.LayoutParams.MATCH_PARENT));
+        row.addView(tailSpacer);
+
+        rowWrapper.addView(row, new HorizontalScrollView.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        list.addView(rowWrapper, rowLp);
     }
         
     

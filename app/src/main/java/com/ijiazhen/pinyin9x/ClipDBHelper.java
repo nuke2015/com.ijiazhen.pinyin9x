@@ -89,6 +89,19 @@ public class ClipDBHelper {
         return result;
     }
 
+    // 2026-08-09: 分页查询剪切板，避免一次性加载全部
+    public List<ClipEntry> getClipsPaged(int page, int pageSize) {
+        List<ClipEntry> result = new ArrayList<>();
+        int offset = page * pageSize;
+        Cursor c = db.rawQuery("SELECT id, text, timestamp FROM clipboard ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+            new String[]{String.valueOf(pageSize), String.valueOf(offset)});
+        while (c.moveToNext()) {
+            result.add(new ClipEntry(c.getLong(0), c.getString(1), c.getLong(2)));
+        }
+        c.close();
+        return result;
+    }
+
     public void deleteClip(long id) {
         db.execSQL("DELETE FROM clipboard WHERE id=?", new Object[]{id});
     }
@@ -125,6 +138,19 @@ public class ClipDBHelper {
     public List<FavEntry> getAllFavorites() {
         List<FavEntry> result = new ArrayList<>();
         Cursor c = db.rawQuery("SELECT id, text, timestamp, pinned FROM favorites ORDER BY pinned DESC, timestamp DESC", null);
+        while (c.moveToNext()) {
+            result.add(new FavEntry(c.getLong(0), c.getString(1), c.getLong(2), c.getInt(3)));
+        }
+        c.close();
+        return result;
+    }
+
+    // 2026-08-09: 分页查询收藏夹，避免一次性加载全部
+    public List<FavEntry> getFavoritesPaged(int page, int pageSize) {
+        List<FavEntry> result = new ArrayList<>();
+        int offset = page * pageSize;
+        Cursor c = db.rawQuery("SELECT id, text, timestamp, pinned FROM favorites ORDER BY pinned DESC, timestamp DESC LIMIT ? OFFSET ?",
+            new String[]{String.valueOf(pageSize), String.valueOf(offset)});
         while (c.moveToNext()) {
             result.add(new FavEntry(c.getLong(0), c.getString(1), c.getLong(2), c.getInt(3)));
         }

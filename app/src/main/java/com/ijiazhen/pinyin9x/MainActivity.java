@@ -2,6 +2,7 @@ package com.ijiazhen.pinyin9x;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.ProgressDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -50,14 +51,23 @@ public class MainActivity extends Activity {
     private static final int BATCH_MIN_LEN_DEFAULT = 6;
     private int ngramPage = 0;
 
+    // [垃圾词清理-2026-11-02] 手误垃圾词判定的默认频率上限。
+    // upsertPhrase 默认 initFreq=300 / delta=50，故 freq 量级为：
+    //   300=学过1次  350=学过2次  400=学过3次
+    // 实测未登录碎片中 freq=300 的占 47907 条，freq=350 的再增 20524 条。
+    // 手误是偶发的 —— 真实会重复输入的词 freq 必然上涨，
+    // 故默认取 300（只清"学过1次"）以把误伤降到最低；用户可调到 350 换更彻底的清理。
+    private static final int JUNK_FREQ_THRESHOLD = 300;
+    // [异步统计-2026-11-02] 热词管理页重建计数。异步统计回调时比对，
+    // 若页面已被重建则丢弃过期结果，避免旧任务把新 UI 覆盖成旧数据。
+    private int hotWordsScreenToken = 0;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.main);
         container = (FrameLayout) findViewById(R.id.container);
         buildHomeScreen();
-        // 2026-07-31: 语音输入所需的录音权限统一在 MainActivity 申请
-        requestVoicePermissionIfNeeded();
     }
 
     // ====== 首页 ======
@@ -91,6 +101,8 @@ public class MainActivity extends Activity {
             {"用户热词管理", "管理用户自定义词组"},
             // [移除热句功能-2026-08-05 05:27:52] 已删除「热句管理」菜单入口
             {"邻接词管理", "管理 N-Gram 邻接词数据"},
+            // [邻接词归转热词-2026-08-24] 首页新增入口：邻接词有意义部分转为热词
+            {"邻接词归转热词", "将邻接词有意义部分转为热词"},
             {"收藏记录管理", "管理收藏夹内容"},
             {"剪切记录管理", "管理剪贴板历史"},
             {"数据备份与恢复", "备份或还原数据库文件"},
@@ -116,18 +128,34 @@ public class MainActivity extends Activity {
             case 5: buildHotWordsScreen(); break;
             // [移除热句功能-2026-08-05 05:27:52] case 6 热句管理已删除，后续编号顺移
             case 6: buildAdjacencyScreen(); break;
-            case 7: buildFavoritesScreen(); break;
-            case 8: buildClipboardScreen(); break;
-            case 9: buildBackupScreen(); break;
+            // [邻接词归转热词-2026-08-24] 新增入口分支，后续编号顺移
+            case 7: buildAdjacencyConvertScreen(); break;
+            case 8: buildFavoritesScreen(); break;
+            case 9: buildClipboardScreen(); break;
+            case 10: buildBackupScreen(); break;
         }
     }
 
     // ====== 1. 输入法管理 ======
+    // [修复-2026-12-22 12:51:59] 意图：去掉上次过宽的包名探测与硬编码类名覆盖——
+    // 输入法管理页本身包名也是 com.android.settings，被误判后强制跳到 InputMethodSettingsActivity，
+    // 该类名在部分 ROM 上打开的不是「输入法管理列表」，导致跳转错误。
+    // 恢复为官方标准入口 ACTION_INPUT_METHOD_SETTINGS（绝大多数机型直达管理列表），仅异常时回退设置首页。
     private void openImeSettings() {
+        Intent intent = new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
-            startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
+            startActivity(intent);
         } catch (Exception e) {
-            toast("无法打开输入法设置");
+            // [修复-2026-12-22 12:51:59] 意图：兜底打开系统设置首页，提示用户手动进入输入法管理
+            try {
+                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(fallback);
+                toast("请进入 系统设置 > 语言与输入法 > 输入法管理");
+            } catch (Exception e2) {
+                toast("无法打开输入法设置");
+            }
         }
     }
 
@@ -650,9 +678,16 @@ public class MainActivity extends Activity {
         root.addView(makeSpace(4));
 
         DictDBHelper db = DictDBHelper.getInstance(this);
-        int phraseCount = db.getUserPhraseCount();
-        TextView stats = new TextView(this);
-        stats.setText("共 " + phraseCount + " 条用户热词");
+        final int phraseCount = db.getUserPhraseCount();
+        // [垃圾词清理-2026-11-02] 顶部直接暴露白名单规模与待清理量，
+        // 让用户一眼看出有多少"手误碎片"可清，无需先进弹窗。
+        // [异步统计-2026-11-02] 该统计要全表扫描十余万条并对 3 张表做存在性判断，
+        // 放在主线程会导致进页面明显卡顿，故先占位、后台算完再回填。
+        final int lexSize = db.getLexiconSize();
+        final int token = ++hotWordsScreenToken;
+        final TextView stats = new TextView(this);
+        stats.setText("共 " + phraseCount + " 条用户热词\n"
+            + "标准词库 " + lexSize + " 条 · 疑似手误垃圾词 统计中…");
         stats.setTextSize(13);
         stats.setTextColor(COLOR_TEXT_DIM);
         stats.setPadding(dp(16), dp(4), dp(16), dp(8));
@@ -736,12 +771,33 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         // [新增多种清理模式-2026-08-05 05:27:52] 热词管理页批量清理入口
-        Button hotBatchBtn = new Button(this);
+        final Button hotBatchBtn = new Button(this);
         hotBatchBtn.setText("批量清理（多种模式）");
         hotBatchBtn.setTextSize(13);
         hotBatchBtn.setTextColor(COLOR_RED);
         hotBatchBtn.setOnClickListener(v -> showHotWordsCleanupDialog(db));
         root.addView(hotBatchBtn);
+
+        // [异步统计-2026-11-02] 后台统计疑似垃圾词数量，算完回填顶部与按钮文案
+        new Thread(() -> {
+            try {
+                final int n = db.countJunkUserPhrases(JUNK_FREQ_THRESHOLD);
+                runOnUiThread(() -> {
+                    if (token != hotWordsScreenToken) return; // 页面已重建，丢弃过期结果
+                    stats.setText("共 " + phraseCount + " 条用户热词\n"
+                        + "标准词库 " + lexSize + " 条 · 疑似手误垃圾词 " + n + " 条");
+                    hotBatchBtn.setText(n > 0
+                        ? "批量清理（含 " + n + " 条手误垃圾词）" : "批量清理（多种模式）");
+                });
+            } catch (Exception e) {
+                // [异常兜底-2026-11-02] 后台线程一旦抛出未捕获异常会静默死掉，
+                // 界面永远停留在占位文案。此前 protected_lexicon 缺表正是借此伪装成"卡顿"。
+                runOnUiThread(() -> {
+                    if (token != hotWordsScreenToken) return;
+                    stats.setText("共 " + phraseCount + " 条用户热词\n垃圾词统计失败：" + e.getMessage());
+                });
+            }
+        }).start();
 
         Button backBtn = new Button(this);
         backBtn.setText("返回首页");
@@ -754,19 +810,23 @@ public class MainActivity extends Activity {
     // [新增多种清理模式-2026-08-05 05:27:52] 热词批量清理：先选模式，再输入阈值，反馈删除条数
     private void showHotWordsCleanupDialog(final DictDBHelper db) {
         final String[] modes = {
+            "★ 手误垃圾词（未登录非词碎片）",
             "频率低的（默认 ≤2）",
             "超过一个月未更新（30天）",
             "超过一周未更新（7天）",
-            "字数太多的（默认 ≥5字）"
+            "字数太多的（默认 ≥5字）",
+            "🔒 保名词管理（永久免疫清理）"
         };
         new AlertDialog.Builder(this)
             .setTitle("选择清理模式")
             .setItems(modes, (d, which) -> {
                 switch (which) {
-                    case 0: promptAndDeleteHotWords(db, "频率上限", 2, "maxFreq"); break;
-                    case 1: doDeleteHotWords(db, 30, "days"); break;
-                    case 2: doDeleteHotWords(db, 7, "days"); break;
-                    case 3: promptAndDeleteHotWords(db, "字数下限", 5, "minLen"); break;
+                    case 0: promptAndCleanJunk(db); break;
+                    case 1: promptAndDeleteHotWords(db, "频率上限", 2, "maxFreq"); break;
+                    case 2: doDeleteHotWords(db, 30, "days"); break;
+                    case 3: doDeleteHotWords(db, 7, "days"); break;
+                    case 4: promptAndDeleteHotWords(db, "字数下限", 5, "minLen"); break;
+                    case 5: showProtectDialog(db); break;
                 }
             })
             .setNegativeButton("取消", null)
@@ -811,6 +871,198 @@ public class MainActivity extends Activity {
         toast("已删除 " + n + " 条用户热词（" + desc + "）");
         buildHotWordsScreen();
     }
+
+    // ====== [垃圾词清理-2026-11-02] ======
+    // 意图：让用户能一键清掉「手误逐字上屏后被自动学习错绑」的非词碎片（如 戴家）。
+    // 两步式交互：先输入阈值预览数量与样例，确认后才真正删除，避免误删。
+
+    /** 模式A：未登录非词碎片 — 输入频率阈值后预览 */
+    private void promptAndCleanJunk(final DictDBHelper db) {
+        if (db.getLexiconSize() <= 0) {
+            toast("标准词库尚未就绪，无法安全判定垃圾词");
+            return;
+        }
+        final EditText input = new EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        input.setText(String.valueOf(JUNK_FREQ_THRESHOLD));
+        input.setSelectAllOnFocus(true);
+        new AlertDialog.Builder(this)
+            .setTitle("清理手误垃圾词")
+            .setMessage("删除条件（需全部满足）：\n"
+                + "· 是用户词（不动系统词库）\n"
+                + "· 2 个字及以上（单字是正常的）\n"
+            + "· 不在标准词库中\n"
+            + "· 频率不高于阈值，且低于 500\n\n"
+            + "以下词已自动保护，永远不会清理：\n"
+            + "· 标准词库与常用词表中的词\n"
+            + "  （家家月嫂、育儿嫂、请月嫂、月嫂…）\n"
+            + "· 你主动「+组词」生成的词（生成即合法，\n"
+            + "  无论之后有没有用过）\n"
+            + "· 收藏夹里的词\n\n"
+            + "频率参考：300=学过1次，350=学过2次，400=学过3次\n"
+                + "手误是偶发的，会重复输入的词 freq 必然上涨，\n"
+                + "故默认 300 最保守；调到 350 清理更彻底、误伤略增。\n\n"
+                + "建议先在「数据备份与恢复」做一次备份。")
+            .setView(input)
+            .setPositiveButton("预览", (d, w) -> {
+                int val;
+                try { val = Integer.parseInt(input.getText().toString().trim()); }
+                catch (Exception e) { val = JUNK_FREQ_THRESHOLD; }
+                confirmCleanJunk(db, Math.max(1, val));
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    /** 模式A：展示数量与样例，确认后删除 */
+    private void confirmCleanJunk(final DictDBHelper db, final int maxFreq) {
+        // [异步统计-2026-11-02] 统计与取样都要扫描十余万条并对 3 张表做存在性判断，
+        // 放在主线程会让「预览」点下去后界面假死，故后台执行 + 等待提示。
+        final ProgressDialog wait = newProgressDialog("正在统计…");
+        wait.show();
+        new Thread(() -> {
+            try {
+                final int n = db.countJunkUserPhrases(maxFreq);
+                final List<DictDBHelper.PhraseEntry> samples =
+                    n > 0 ? db.getJunkSamples(maxFreq, 10) : null;
+                runOnUiThread(() -> {
+                    wait.dismiss();
+                    if (n <= 0) {
+                        toast("没有符合条件的垃圾词");
+                        return;
+                    }
+                    showJunkConfirmDialog(db, maxFreq, n, samples);
+                });
+            } catch (Exception e) {
+                // [异常兜底-2026-11-02] 统计/取样任一环节抛异常时必须关掉等待框，
+                // 否则等待框永久转圈、用户以为清理在跑实则一行都没执行。
+                runOnUiThread(() -> {
+                    wait.dismiss();
+                    toast("预览失败：" + e.getMessage());
+                });
+            }
+        }).start();
+    }
+
+    /** 统一的等待/进度对话框（不可取消，避免删除中途返回导致状态不一致） */
+    @SuppressWarnings("deprecation")
+    private ProgressDialog newProgressDialog(String message) {
+        ProgressDialog pd = new ProgressDialog(this);
+        pd.setMessage(message);
+        pd.setCancelable(false);
+        return pd;
+    }
+
+    /** 模式A：确认弹窗（数量 + 频率最高的样例） */
+    private void showJunkConfirmDialog(final DictDBHelper db, final int maxFreq,
+                                       final int n,
+                                       final List<DictDBHelper.PhraseEntry> samples) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("共 ").append(n).append(" 条符合清理条件\n\n频率最高的样例:\n");
+        if (samples != null) {
+            for (DictDBHelper.PhraseEntry p : samples) {
+                sb.append("  ").append(p.text).append("  (").append(p.digitSeq)
+                  .append(", ").append(p.frequency).append(")\n");
+            }
+        }
+        sb.append("\n确定删除吗？可在「数据备份与恢复」还原。");
+        new AlertDialog.Builder(this)
+            .setTitle("确认清理手误垃圾词")
+            .setMessage(sb.toString())
+            .setPositiveButton("删除 " + n + " 条", (d, w) -> runJunkDeletion(db, maxFreq))
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    /** 后台执行清理，完成后刷新页面 */
+    private void runJunkDeletion(final DictDBHelper db, final int maxFreq) {
+        final ProgressDialog pd = newProgressDialog("正在清理，请勿离开…");
+        pd.show();
+        new Thread(() -> {
+            try {
+                final int deleted = db.deleteJunkUserPhrases(maxFreq);
+                runOnUiThread(() -> {
+                    pd.dismiss();
+                    toast("已清理 " + deleted + " 条手误垃圾词（已拉黑，不会再自动学回来）");
+                    buildHotWordsScreen();
+                });
+            } catch (Exception e) {
+                // [异常兜底-2026-11-02] 删除失败必须反馈而不是永久转圈。
+                // 之前 protected_lexicon 缺表时异常穿透此处，
+                // 表现即"点了删除一直转圈，戴家一条没少"。
+                runOnUiThread(() -> {
+                    pd.dismiss();
+                    toast("清理失败：" + e.getMessage());
+                });
+            }
+        }).start();
+    }
+
+    // ====== [生成即合法-2026-11-02] 保名词管理 ======
+    // 意图：用户有明确职业背景，会造品牌词 / 职业词（家家月嫂、育儿嫂、请月嫂…）。
+    // 这些词一旦生成即为合法词，哪怕一次都没用过也不能当垃圾词清掉。
+    // 本入口让用户显式把它们钉进白名单，永久免疫任何清理。
+
+    private void showProtectDialog(final DictDBHelper db) {
+        final int bl = db.getBlacklistCount();
+        final String[] items = {
+            "把收藏夹的词全部保名",
+            "手动输入词形保名",
+            bl > 0 ? ("清空垃圾词黑名单（当前 " + bl + " 条）") : "清空垃圾词黑名单（当前为空）"
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("保名词管理")
+            .setMessage("保名后的词永久免疫垃圾词清理。\n"
+                + "适合品牌词、职业词等合法低频词。\n\n"
+                + "当前标准词库 " + db.getLexiconSize() + " 条 · 已保名 "
+                + db.getProtectedCount() + " 条。\n\n"
+                + "被清理的手误词会进黑名单、不再自动学回；\n"
+                + "误清的词可通过手动保名或主动「+组词」解锁。")
+            .setItems(items, (d, which) -> {
+                if (which == 0) {
+                    int n = db.protectFavorites();
+                    toast(n > 0 ? ("已保名 " + n + " 条收藏词")
+                                : "收藏夹没有新词需要保名");
+                    buildHotWordsScreen();
+                } else if (which == 1) {
+                    promptProtectPhrase(db);
+                } else {
+                    if (bl <= 0) { toast("黑名单为空"); return; }
+                    db.clearJunkBlacklist();
+                    toast("已清空黑名单，这些词允许重新自动学习");
+                    buildHotWordsScreen();
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void promptProtectPhrase(final DictDBHelper db) {
+        final EditText input = new EditText(this);
+        input.setHint("如：家家月嫂 催乳师");
+        new AlertDialog.Builder(this)
+            .setTitle("手动保名")
+            .setMessage("输入要永久保留的词形，多个词用空格分隔：\n"
+                + "（生成即合法，保名后无论是否用过都不会被清理）")
+            .setView(input)
+            .setPositiveButton("保名", (d, w) -> {
+                String s = input.getText().toString().trim();
+                if (s.isEmpty()) { toast("未输入内容"); return; }
+                int cnt = 0;
+                for (String wd : s.split("\\s+")) {
+                    if (wd.length() >= 2 && wd.length() <= 6) {
+                        db.protectPhrase(wd);
+                        cnt++;
+                    }
+                }
+                toast("已保名 " + cnt + " 个词");
+                buildHotWordsScreen();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+
 
     // [移除热句功能-2026-08-05 05:27:52] 已删除整个 buildHotSentencesScreen 方法
 
@@ -1010,6 +1262,77 @@ public class MainActivity extends Activity {
         toast("已删除 " + n + " 条邻接词（" + desc + "）");
         ngramPage = 0;
         renderAdjacencyScreen();
+    }
+
+    // [邻接词归转热词-2026-08-24] 首页功能：邻接词归转热词
+    private void buildAdjacencyConvertScreen() {
+        container.removeAllViews();
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(COLOR_BG);
+
+        root.addView(makeHeader("邻接词归转热词", v -> buildHomeScreen()));
+        root.addView(makeSpace(4));
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        final DictDBHelper db = DictDBHelper.getInstance(this);
+        int total = db.getAdjacencyCount();
+        int phraseCount = db.getUserPhraseCount();
+
+        TextView info = new TextView(this);
+        info.setText("将邻接词中有意义的部分转为热词。\n"
+            + "例：邻接「家家 → 月嫂」→ 热词「家家月嫂｜家家｜月嫂」\n"
+            + "热词不存在则新增，已存在则加强频率排序。\n"
+            + "\n当前邻接词 " + total + " 条，用户热词 " + phraseCount + " 条");
+        info.setTextSize(13);
+        info.setTextColor(COLOR_TEXT);
+        info.setBackgroundColor(COLOR_SURFACE);
+        info.setPadding(dp(12), dp(10), dp(12), dp(10));
+        content.addView(info);
+        content.addView(makeSpace(12));
+
+        final TextView resultText = new TextView(this);
+        resultText.setTextSize(14);
+        resultText.setTextColor(COLOR_TEXT);
+        resultText.setBackgroundColor(COLOR_SURFACE);
+        resultText.setPadding(dp(12), dp(10), dp(12), dp(10));
+        resultText.setMinHeight(dp(80));
+        resultText.setText("点击下方按钮开始归转。");
+        content.addView(resultText);
+        content.addView(makeSpace(8));
+
+        final Button runBtn = new Button(this);
+        runBtn.setText("立即归转");
+        runBtn.setOnClickListener(v -> {
+            runBtn.setEnabled(false);
+            runBtn.setText("归转中...");
+            resultText.setText("正在归转，请稍候...");
+            new Thread(() -> {
+                final int[] r = db.convertAdjacencyToPhrases();
+                runOnUiThread(() -> {
+                    resultText.setText("归转完成：\n  新增热词 " + r[0] + " 条\n  加强热词 " + r[1] + " 条");
+                    runBtn.setEnabled(true);
+                    runBtn.setText("立即归转");
+                    toast("归转完成：新增 " + r[0] + "，加强 " + r[1]);
+                });
+            }).start();
+        });
+        content.addView(runBtn);
+        content.addView(makeSpace(8));
+
+        Button backBtn = new Button(this);
+        backBtn.setText("返回首页");
+        backBtn.setOnClickListener(v -> buildHomeScreen());
+        content.addView(backBtn);
+
+        sv.addView(content);
+        root.addView(sv);
+        container.addView(root);
     }
 
     // ====== 7. 收藏记录管理 ======
@@ -1307,7 +1630,6 @@ public class MainActivity extends Activity {
 
     // 2026-07-31: 备份/恢复改为直接复制 db 到公共下载目录 Download
     private static final int REQ_STORAGE = 1001;
-    private static final int REQ_VOICE = 1002;
     private static final int REQ_FILE_PICK = 1003;
     // [新增手动增量还原-2026-08-05 05:27:52] 增量还原文件选择请求码
     private static final int REQ_FILE_PICK_INCREMENTAL = 1004;
@@ -1320,6 +1642,11 @@ public class MainActivity extends Activity {
     }
 
     private void backupToDownloads(String sourcePath) {
+        // [性能优化-2026-11-18] WAL 模式下先 checkpoint，把未落盘的学习数据合并回主库，
+        // 否则直接复制 .db 文件会丢失最近的邻接词/热词。
+        DictDBHelper dictForBackup = DictDBHelper.getInstance();
+        if (dictForBackup != null) dictForBackup.checkpoint();
+
         File src = new File(sourcePath);
         if (!src.exists()) {
             toast("源文件不存在: " + sourcePath);
@@ -1400,6 +1727,10 @@ public class MainActivity extends Activity {
     }
 
     private void doRestore(BackupFileInfo backup, String targetPath) {
+        // [性能优化-2026-11-18] 覆盖主库文件前先 checkpoint 旧库（TRUNCATE 清空 -wal），
+        // 避免残留的 WAL 日志被应用到还原后的新库造成数据污染。
+        DictDBHelper dictForRestore = DictDBHelper.getInstance();
+        if (dictForRestore != null) dictForRestore.checkpoint();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 InputStream in = getContentResolver().openInputStream(backup.uri);
@@ -1619,19 +1950,7 @@ public class MainActivity extends Activity {
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             if (requestCode == REQ_STORAGE) {
                 toast("权限已授予，请再次点击备份或还原");
-            } else if (requestCode == REQ_VOICE) {
-                toast("录音权限已授予，语音输入可用");
-                // 2026-07-31: 通知输入法自动启动语音识别
-                sendBroadcast(new Intent(PinyinIME.ACTION_VOICE_PERMISSION_GRANTED));
             }
-        }
-    }
-
-    // 2026-07-31: 申请语音输入所需的录音权限
-    private void requestVoicePermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= 23 &&
-            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_VOICE);
         }
     }
 
