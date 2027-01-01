@@ -10,7 +10,7 @@ clean_dict.py — 预置词库净化工具
   删除 phrases 中满足以下条件的行：
     1. source='user'
     2. length(phrase) >= 2（单字是正常词）
-    3. phrase 不在白名单（system 词形 ∪ extra_phrases.txt 词形）
+    3. phrase 不在白名单（db 中 source='system' 的词形）
 
   白名单 True  → 保留
   白名单 False → 删除（同步清掉库中该词形的所有行）
@@ -18,8 +18,7 @@ clean_dict.py — 预置词库净化工具
 用法：python -X utf8 tools\clean_dict.py [--dry-run] [--deep] [--threshold N]
 
 --deep 深度清洗：不区分频率，删除所有白名单外的 user 行 ——
-预置库只保留 system 词，词形如「代驾/月嫂」等由 extra_phrases.txt
-在手机首装时导入（system 身份），不依赖这些历史 user 行。
+预置库只保留 system 词，所有词库读取全部走 db，无外部文本依赖。
 
 --threshold 仅保留兼容，当前判定不看频率，白名单是唯一判据。
 """
@@ -28,7 +27,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(ROOT, 'app', 'src', 'main', 'assets', 'pinyin_dict.db')
-EXTRA = os.path.join(ROOT, 'app', 'src', 'main', 'assets', 'extra_phrases.txt')
 BAK = DB + '.bak'
 
 DRY_RUN = '--dry-run' in sys.argv
@@ -43,14 +41,8 @@ whitelist = set()
 with sqlite3.connect(DB) as db:
     for (p,) in db.execute("SELECT DISTINCT phrase FROM phrases WHERE source='system'"):
         whitelist.add(p)
-n_sys = len(whitelist)
-with open(EXTRA, encoding='utf-8') as f:
-    for line in f:
-        w = line.split('|')[0].strip()
-        if w:
-            whitelist.add(w)
-print('[1] 白名单: system %d + extra = 共 %d 词形 (%.1fs)'
-      % (n_sys, len(whitelist), time.time() - t0))
+print('[1] 白名单: system %d 词形 (%.1fs)'
+      % (len(whitelist), time.time() - t0))
 
 # ---------- 2. 多线程分片扫描待删 user 脏词 ----------
 # 白名单为唯一判据：user 且多字且不在白名单 → 脏词形
