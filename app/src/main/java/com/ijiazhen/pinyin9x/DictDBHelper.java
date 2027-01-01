@@ -26,10 +26,12 @@ public class DictDBHelper {
     // 现改为记录已升级到的版本号，落后时增量合并 assets 中的系统词（不覆盖用户词）。
     private static final String PREFS_NAME = "dict_meta";
     private static final String KEY_DICT_VERSION = "dict_version";
-    // 每次更新 assets/pinyin_dict.db 或 assets/extra_phrases.txt 后，请 +1 以触发老设备补词
+    // 每次更新 assets/pinyin_dict.db 后，请 +1 以触发老设备补词
     // [修复-2026-12-22 11:55:00] 意图：2→3 触发老设备重新导入补充词表，
     //   一并覆盖上一轮代价/代驾修复与本轮常用成语补充（一举两得/岁月静好等）。
-    private static final int DICT_VERSION = 3;
+    // [去 extra_phrases-2027-01-01] 3→4：代码移除对 extra_phrases.txt 的依赖，
+    //   词库全部只从 pinyin_dict.db 读取，触发老设备合并新版 db。
+    private static final int DICT_VERSION = 4;
 
     //新增对外获取方法
     public static DictDBHelper getInstance(){
@@ -120,11 +122,10 @@ public class DictDBHelper {
             // 老数据统一初始化为当前时间，避免排序退化为全 0
             db.execSQL("UPDATE phrases SET updated_at=?", new Object[]{System.currentTimeMillis() / 1000});
         }
-        // [词库版本化-2026-11-02] 补词动作统一收拢到「版本落后时」执行一次：
-        // 原先每次启动都全量导入 extra_phrases.txt（3 万条 INSERT）会拖慢启动，
-        // 现改为仅在版本落后时补词，并增量合并 assets 系统词。
+        // [词库版本化-2026-11-02] 补词动作统一收拢到「版本落后时」执行一次。
+        // [去 extra_phrases-2027-01-01] 移除 importExtraPhrases，词库全部只走 db：
+        //   增量合并 assets 系统词 + 从 db 的 system 词构建白名单。
         if (localVer < DICT_VERSION) {
-            importExtraPhrases(ctx);
             mergeSystemDictFromAssets(ctx);
             buildSystemLexicon(ctx);
             // [预置库污染修复-2026-11-02] 实测 assets/pinyin_dict.db 被打进了
@@ -157,53 +158,6 @@ public class DictDBHelper {
             for (char c : groups[d].toCharArray()) {
                 EXTRA_LETTER_TO_DIGIT[c - 'a'] = d;
             }
-        }
-    }
-
-    /**
-     * 2026-08-09: 从 assets/extra_phrases.txt 导入常用词补充表
-     * 每行格式：词组|拼音|频率，幂等导入（INSERT OR IGNORE 依赖 UNIQUE(digit_seq, phrase)）
-     */
-    private void importExtraPhrases(Context ctx) {
-        try (InputStream in = ctx.getAssets().open("extra_phrases.txt");
-             BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"))) {
-            db.beginTransaction();
-            try {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    line = line.trim();
-                    if (line.isEmpty()) continue;
-                    String[] parts = line.split("\\|");
-                    if (parts.length != 3) continue;
-                    String phrase = parts[0].trim();
-                    String pinyin = parts[1].trim();
-                    long freq;
-                    try {
-                        freq = Long.parseLong(parts[2].trim());
-                    } catch (NumberFormatException e) {
-                        continue;
-                    }
-                    StringBuilder digits = new StringBuilder();
-                    boolean valid = true;
-                    for (char c : pinyin.toCharArray()) {
-                        int idx = c - 'a';
-                        if (idx < 0 || idx >= 26) { valid = false; break; }
-                        digits.append(EXTRA_LETTER_TO_DIGIT[idx]);
-                    }
-                    if (!valid || digits.length() == 0) continue;
-                    db.execSQL("INSERT OR IGNORE INTO phrases (digit_seq, phrase, freq, source, updated_at) VALUES (?,?,?,'system',?)",
-                        new Object[]{digits.toString(), phrase, freq, System.currentTimeMillis() / 1000});
-                }
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
-            }
-        } catch (IOException e) {
-            // [补词兜底告警-2026-11-02] 意图：本表是老库升级补词的唯一兜底链路，
-            // 原先空 catch 静默吞掉异常，导致缺词问题长期无法被发现。改为显式告警，
-            // 便于定位 assets 打包遗漏（历史原因：该文件从未真正加入仓库）。
-            android.util.Log.w("DictDBHelper",
-                "extra_phrases.txt 未找到或读取失败，老库将缺少常用词补充: " + e.getMessage());
         }
     }
 
@@ -265,8 +219,8 @@ public class DictDBHelper {
      * 实测这类未登录碎片共 69312 条，占全部用户词的 69%
      * （样例：她记得的 / 树百获 / 圣超凡 / 上添花 / 见倾心 / 洋洒洒）。
      *
-     * 白名单 = assets 词库中 source='system' 的词形 ∪ extra_phrases.txt 的词形。
-     * 重建式导入：每次升级清空重灌，保证与 assets 一致。
+     * 白名单 = db 中 source='system' 的词形（[去 extra_phrases-2027-01-01] 全部只走 db，
+     * 不再读取 extra_phrases.txt）。重建式导入：每次升级清空重灌，保证与 assets 一致。
      */
     private void buildSystemLexicon(Context ctx) {
         File tmp = new File(ctx.getCacheDir(), "lexicon_src_" + System.currentTimeMillis() + ".db");
@@ -301,27 +255,6 @@ public class DictDBHelper {
             if (tmp.exists()) tmp.delete();
         }
 
-        // extra_phrases.txt 的词形同样视为标准词（纯文本，无需 ATTACH）
-        try (InputStream in = ctx.getAssets().open("extra_phrases.txt");
-             BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"))) {
-            db.beginTransaction();
-            try {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    line = line.trim();
-                    if (line.isEmpty()) continue;
-                    String[] parts = line.split("\\|");
-                    if (parts.length != 3) continue;
-                    db.execSQL("INSERT OR IGNORE INTO system_lexicon (phrase) VALUES (?)",
-                        new Object[]{parts[0].trim()});
-                }
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
-            }
-        } catch (IOException e) {
-            android.util.Log.w("DictDBHelper", "extra_phrases.txt 未找到，白名单仅含系统词", e);
-        }
         // 白名单已重建，作废缓存以便下次重新统计
         lexiconSizeCache = -1;
     }

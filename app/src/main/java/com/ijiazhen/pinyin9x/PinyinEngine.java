@@ -152,14 +152,17 @@ public class PinyinEngine {
         long nowSec = System.currentTimeMillis() / 1000;
 
         // 1. 已知词组查询
-        List<DictDBHelper.PhraseEntry> phrases = dbHelper.queryPhrasesByDigitSeq(digitStr, 50);
+        // [入库即命中-2027-01-01] 上限放宽到 1000（覆盖当前库最大同码词数 623）：
+        // 只要词进了 phrases 表，哪怕 freq=0 也必须能命中，不允许按 freq DESC 排序后被 LIMIT 截掉。
+        List<DictDBHelper.PhraseEntry> phrases = dbHelper.queryPhrasesByDigitSeq(digitStr, 1000);
         for (DictDBHelper.PhraseEntry p : phrases) {
             results.add(new Candidate(p.text, digitStr, "known", scoreFor(p, nowSec)));
         }
 
         // [词组前缀匹配-2026-08-05] 输入部分数字串时，匹配 digit_seq 以该串开头的词组
         // 例如输入"阿"(2)时匹配"阿姨"(294)，权重低于精确匹配，高于 DP 组合
-        List<DictDBHelper.PhraseEntry> prefixPhrases = dbHelper.queryPhrasesByDigitSeqPrefix(digitStr, 50);
+        // [入库即命中-2027-01-01] 同上，放宽到 1000，避免低频前缀词被截断
+        List<DictDBHelper.PhraseEntry> prefixPhrases = dbHelper.queryPhrasesByDigitSeqPrefix(digitStr, 1000);
         for (DictDBHelper.PhraseEntry p : prefixPhrases) {
             results.add(new Candidate(p.text, digitStr, "prefix", scoreFor(p, nowSec) * 0.5));
         }
